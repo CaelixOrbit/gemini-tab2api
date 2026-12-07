@@ -137,7 +137,7 @@ func (p *toolProtocol) instructions() string {
 	return rules + `
 Emit tool calls only in the visible reply, never in thinking or reasoning content. Use only function and parameter names declared in <functions>. Do not execute the tools or invent results.
 When calling tools, output only a single <gt2a_tool_calls> block with one <call> per invocation. Do not add call IDs or Markdown fences. If no call is needed and calls are optional, reply normally without a block.
-Use one <arg> per argument. For type="string", put the raw string in CDATA: preserve real newlines, quotes and backslashes without JSON escaping. For type="json", put a valid JSON value in CDATA. Replace literal ]]> with ]]]]><![CDATA[> and use XML entities for special characters in parameter names.
+Use one <arg> per argument. Set type to exactly "string" or "json"; no other type values are allowed. For type="string", put the raw string in CDATA: preserve real newlines, quotes and backslashes without JSON escaping. For type="json", put a valid JSON value in CDATA. Replace literal ]]> with ]]]]><![CDATA[> and use XML entities for special characters in parameter names.
 
 Example:
 <gt2a_tool_calls>
@@ -216,7 +216,7 @@ func historyArguments(arguments string) (map[string]json.RawMessage, bool) {
 
 var (
 	callTag     = regexp.MustCompile(`^<call\s+name\s*=\s*"([^"<]*)"\s*>`)
-	argTag      = regexp.MustCompile(`^<arg\s+name\s*=\s*"([^"<]*)"\s+type\s*=\s*"([^"<]*)"\s*>`)
+	argTag      = regexp.MustCompile(`^<arg\s+name\s*=\s*"([^"<]*)"(?:\s+type\s*=\s*"([^"<]*)")?\s*>`)
 	fenceTag    = regexp.MustCompile("^(`{3,}|~{3,})[ \t]*(?:xml|text)?[ \t]*\r?\n")
 	outerFences = func() map[string]string {
 		fences := make(map[string]string)
@@ -300,7 +300,7 @@ func parseToolBlock(body string, p *toolProtocol) ([]toolCall, *apiError) {
 		for !strings.HasPrefix(body, "</call>") {
 			arg := argTag.FindStringSubmatch(body)
 			if arg == nil {
-				return nil, invalidToolCall("Expected an <arg name=\"...\" type=\"...\"> tag or a </call> closing tag.")
+				return nil, invalidToolCall("Expected an <arg name=\"...\"> tag (optionally with a type attribute) or a </call> closing tag.")
 			}
 			key, ok := decodeXMLAttribute(arg[1])
 			if !ok {
@@ -318,17 +318,16 @@ func parseToolBlock(body string, p *toolProtocol) ([]toolCall, *apiError) {
 				return nil, invalidToolCall("A tool argument is missing the ]]></arg> closing boundary.")
 			}
 			value = strings.ReplaceAll(value, cdataSplit, cdataClose)
-			switch arg[2] {
-			case "string":
+			typ := strings.ToLower(strings.TrimSpace(arg[2]))
+			switch typ {
+			case "", "string", "text":
 				args[key], _ = json.Marshal(value)
-			case "json":
-				raw := json.RawMessage(value)
-				if !json.Valid(raw) {
+			default:
+				var decoded any
+				if err := json.Unmarshal([]byte(value), &decoded); err != nil {
 					return nil, invalidToolCall("A tool argument contains invalid JSON.")
 				}
-				args[key] = raw
-			default:
-				return nil, invalidToolCall("A tool argument type must be string or json.")
+				args[key], _ = json.Marshal(decoded)
 			}
 			body = strings.TrimSpace(rest)
 		}
