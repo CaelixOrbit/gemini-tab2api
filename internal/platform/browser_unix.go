@@ -8,11 +8,7 @@ import (
 	"syscall"
 )
 
-func findBrowser(kind BrowserKind) string {
-	names := []string{"google-chrome", "google-chrome-stable", "chrome"}
-	if kind == BrowserEdge {
-		names = []string{"microsoft-edge", "microsoft-edge-stable", "msedge"}
-	}
+func browserOnPath(names ...string) string {
 	for _, name := range names {
 		if path, err := exec.LookPath(name); err == nil {
 			return path

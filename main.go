@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"embed"
@@ -13,12 +12,10 @@ import (
 	"io/fs"
 	"log"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
 	"time"
-	"unicode/utf16"
 
 	"github.com/CaelixOrbit/gemini-tab2api/internal/env"
 	"github.com/CaelixOrbit/gemini-tab2api/internal/gateway"
@@ -174,18 +171,11 @@ func run(ctx context.Context, dev bool, browserOverride string) error {
 			if browser.Kind == platform.BrowserEdge {
 				return errors.Join(errors.New("Edge extension did not connect within 15 seconds"), managed.Close())
 			}
-			clipboard := make([]byte, 0, 2*len(e.ExtensionDir))
-			for _, unit := range utf16.Encode([]rune(e.ExtensionDir)) {
-				clipboard = append(clipboard, byte(unit), byte(unit>>8))
-			}
-			clip := exec.Command("clip.exe")
-			clip.Stdin = bytes.NewReader(clipboard)
-			if clip.Run() != nil {
+			if err := platform.CopyToClipboard(e.ExtensionDir); err != nil {
 				fmt.Println(e.ExtensionDir)
-			} else {
-				fmt.Println("首次使用 Chrome 请在浏览器打开 chrome://extensions，开启右上角【开发者模式】，点击【加载已解压的扩展程序】并 Ctrl+V 粘贴路径（路径已自动复制，仅首次需要，后续启动将自动加载）")
-				fmt.Println("加载后请刷新 Gemini 标签页。")
 			}
+			fmt.Println("首次使用 Chrome 请在浏览器打开 chrome://extensions，开启右上角【开发者模式】，点击【加载已解压的扩展程序】并粘贴路径（仅首次需要，后续启动将自动加载）")
+			fmt.Println("加载后请刷新 Gemini 标签页。")
 			poll.Reset(500 * time.Millisecond)
 		}
 	}

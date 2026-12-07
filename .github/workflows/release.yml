@@ -1,0 +1,46 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: npm ci --prefix extension
+      - run: npm run build --prefix extension
+      - name: Build binaries and checksums
+        shell: bash
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          mkdir -p dist
+          for target in windows/amd64 windows/arm64 darwin/amd64 darwin/arm64 linux/amd64 linux/arm64; do
+            goos=${target%/*}
+            goarch=${target#*/}
+            output="dist/gemini-tab2api-$goos-$goarch"
+            if [[ $goos == windows ]]; then
+              output+=.exe
+            fi
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath \
+              -ldflags "-s -w -X github.com/CaelixOrbit/gemini-tab2api/internal/updater.Version=${version}" \
+              -o "$output" .
+          done
+          (cd dist && sha256sum gemini-tab2api-* > checksums.txt)
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: dist/*
+          generate_release_notes: true

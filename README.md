@@ -20,6 +20,12 @@ go build -o bin/gemini-tab2api.exe .
 
 程序每次启动都就地同步内嵌扩展，不重建解包目录。两种浏览器都不带调试或自动化参数，以免触发 Gemini 的 BotGuard。扩展连接后终端显示网关地址、配置路径和解包目录。
 
+## 跨平台构建与发布
+
+先按上面的 npm 命令构建扩展，再从仓库根目录指定目标平台，例如 `CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build .`。
+
+推送 `v*` 标签会触发 GitHub Actions，为 Windows、macOS 和 Linux 分别发布 `amd64`、`arm64` 二进制，共 6 个内嵌扩展的文件和 `checksums.txt`。
+
 ## 请求示例（Windows PowerShell）
 
 在另一终端运行。以下使用 Windows `--dev` 默认配置路径；若入口显示不同路径，以入口为准。不需要打印或复制密钥。
