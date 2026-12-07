@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -77,6 +78,25 @@ type ManagedBrowser struct {
 	closeErr  error
 }
 
+func browserArgs(profileDir string) []string {
+	return []string{
+		"--user-data-dir=" + profileDir,
+		"--no-first-run",
+		"--no-default-browser-check",
+	}
+}
+
+func LaunchLogin(ctx context.Context, browser BrowserExecutable, profileDir string) error {
+	if err := os.MkdirAll(profileDir, 0700); err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, browser.Path, append(browserArgs(profileDir), GeminiAppURL)...)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start %s for login: %w", browser.Kind, err)
+	}
+	return cmd.Wait()
+}
+
 func LaunchBrowser(ctx context.Context, browser BrowserExecutable, profileDir, extensionDir, extensionID, startURL string) (*ManagedBrowser, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -87,22 +107,13 @@ func LaunchBrowser(ctx context.Context, browser BrowserExecutable, profileDir, e
 	if startURL == "" {
 		startURL = GeminiAppURL
 	}
-	args := []string{
-		"--user-data-dir=" + profileDir,
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--disable-background-mode",
-		"--new-window",
-		"--window-position=0,0",
-		"--window-size=1280,860",
-	}
 	b := &ManagedBrowser{
 		Kind:       browser.Kind,
 		Path:       browser.Path,
 		ProfileDir: profileDir,
 		done:       make(chan struct{}),
 	}
-	if err := b.start(ctx, args, extensionDir, extensionID, startURL); err != nil {
+	if err := b.start(ctx, browserArgs(profileDir), extensionDir, extensionID, startURL); err != nil {
 		return nil, fmt.Errorf("start %s: %w", b.Kind, err)
 	}
 	return b, nil

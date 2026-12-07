@@ -15,9 +15,9 @@ go build -o bin/gemini-tab2api.exe .
 
 `--dev` 使用独立配置及受管浏览器资料，默认监听 `127.0.0.1:28765`；不加 `--dev` 默认监听 `127.0.0.1:18765`。启动时会显示实际地址、配置路径和运行时解包目录。浏览器默认优先 Chrome，未找到才用 Edge；可在 `config.json` 用 `browser` 或 `browser_path` 显式指定。
 
-单个 EXE 内嵌扩展。它先在当前环境解包并写入私有 `bridge-bootstrap.json`，再用私有 DevTools 管道把扩展自动装入隔离 Profile，确认扩展 ID 后打开 Gemini。不需要手动装扩展。该管道与业务 WebSocket 分离，不监听调试 TCP 端口；如果浏览器不允许启动握手，程序报错退出。
+单个 EXE 内嵌扩展，并在启动时解包到当前环境、写入私有 `bridge-bootstrap.json`。Windows 首次启动或指定 `--login` 时，先用隔离 Profile 打开不启用调试的登录窗口。手动登录 Google 并看到 Gemini 聊天界面后关闭该窗口；浏览器正常退出后，程序写入空的 `profile_ready`，再用同一 Profile 自动重启并装入扩展。已有标记时跳过登录；需要重新登录时，退出程序后加 `--login` 重启。
 
-请在受管 Gemini 标签手动登录 Google 并保持该标签为活动标签。`Gemini extension paired.` 表示扩展已与本机网关配对，并不表示 Google 已登录。关闭受管浏览器或按 Ctrl+C 可退出。
+第二阶段从 `DevToolsActivePort` 取得回环调试地址，核对扩展 ID 并打开 Gemini 标签后立即断开调试 WebSocket。调试 TCP 监听由浏览器持有，随浏览器退出回收，与业务 WebSocket 分离。`Gemini extension paired.` 只表示扩展已与网关配对。保持受管 Gemini 标签为活动标签；关闭浏览器或按 Ctrl+C 可退出。
 
 ## 请求示例（Windows PowerShell）
 

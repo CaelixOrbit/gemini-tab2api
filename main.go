@@ -13,6 +13,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"time"
 
@@ -28,6 +29,7 @@ var extensionAssets embed.FS
 
 func main() {
 	dev := flag.Bool("dev", false, "use the isolated development environment")
+	login := flag.Bool("login", false, "open the Windows login browser before starting the bridge")
 	version := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 	if *version {
@@ -37,12 +39,12 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	if err := run(ctx, *dev); err != nil {
+	if err := run(ctx, *dev, *login); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, dev bool) error {
+func run(ctx context.Context, dev, login bool) error {
 	e, err := env.Resolve(dev)
 	if err != nil {
 		return err
@@ -127,7 +129,31 @@ func run(ctx context.Context, dev bool) error {
 	if ctx.Err() != nil {
 		return nil
 	}
-	managed, err := platform.LaunchBrowser(ctx, browser, e.ProfileDir(kind), e.ExtensionDir, extensionID, platform.GeminiAppURL)
+	profileDir := e.ProfileDir(kind)
+	if runtime.GOOS == "windows" {
+		ready := filepath.Join(e.DataDir, "profile_ready")
+		if login {
+			if err := os.Remove(ready); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("reset profile_ready: %w", err)
+			}
+		}
+		if _, err := os.Stat(ready); errors.Is(err, os.ErrNotExist) {
+			fmt.Println("请在弹出的浏览器中登录 Google 账号，看到聊天界面后直接关闭浏览器窗口即可自动接入扩展")
+			err := platform.LaunchLogin(ctx, browser, profileDir)
+			if ctx.Err() != nil {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("login browser: %w", err)
+			}
+			if err := os.WriteFile(ready, nil, 0600); err != nil {
+				return fmt.Errorf("write profile_ready: %w", err)
+			}
+		} else if err != nil {
+			return fmt.Errorf("check profile_ready: %w", err)
+		}
+	}
+	managed, err := platform.LaunchBrowser(ctx, browser, profileDir, e.ExtensionDir, extensionID, platform.GeminiAppURL)
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}
@@ -135,7 +161,7 @@ func run(ctx context.Context, dev bool) error {
 		return err
 	}
 	fmt.Printf("Gateway: http://%s\nConfig: %s\nUnpacked extension: %s\n", addr, e.ConfigPath, e.ExtensionDir)
-	fmt.Println("Sign in on the managed Gemini tab and keep it active.")
+	fmt.Println("Keep the managed Gemini tab active.")
 
 	select {
 	case <-ctx.Done():

@@ -3,19 +3,23 @@
 package platform
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unsafe"
 
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
@@ -80,10 +84,8 @@ func envOr(name, fallback string) string {
 }
 
 type browserProcess struct {
-	mu       sync.Mutex
-	job      windows.Handle
-	commands *os.File
-	replies  *os.File
+	mu  sync.Mutex
+	job windows.Handle
 }
 
 func (b *ManagedBrowser) start(ctx context.Context, args []string, extensionDir, extensionID, startURL string) error {
@@ -91,29 +93,11 @@ func (b *ManagedBrowser) start(ctx context.Context, args []string, extensionDir,
 	if err != nil {
 		return err
 	}
-	var child [2]windows.Handle
-	var replyHandle, commandHandle windows.Handle
-	defer closeHandle(&child[0])
-	defer closeHandle(&child[1])
-	defer closeHandle(&replyHandle)
-	defer closeHandle(&commandHandle)
-	if err := windows.CreatePipe(&child[0], &commandHandle, nil, 0); err != nil {
-		return fmt.Errorf("create DevTools command pipe: %w", err)
+	portFile := filepath.Join(b.ProfileDir, "DevToolsActivePort")
+	if err := os.Remove(portFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove stale DevToolsActivePort: %w", err)
 	}
-	if err := windows.CreatePipe(&replyHandle, &child[1], nil, 0); err != nil {
-		return fmt.Errorf("create DevTools reply pipe: %w", err)
-	}
-	for _, handle := range child {
-		if err := windows.SetHandleInformation(handle, windows.HANDLE_FLAG_INHERIT, windows.HANDLE_FLAG_INHERIT); err != nil {
-			return fmt.Errorf("allow the browser to inherit its DevTools pipe: %w", err)
-		}
-	}
-	args = append(args,
-		"--remote-debugging-pipe",
-		fmt.Sprintf("--remote-debugging-io-pipes=%d,%d", child[0], child[1]),
-		"--enable-unsafe-extension-debugging",
-		"about:blank",
-	)
+	args = append(args, "--remote-debugging-port=0", "--enable-unsafe-extension-debugging")
 	app, err := windows.UTF16PtrFromString(b.Path)
 	if err != nil {
 		return err
@@ -138,25 +122,11 @@ func (b *ManagedBrowser) start(ctx context.Context, args []string, extensionDir,
 		return err
 	}
 
-	attrs, err := windows.NewProcThreadAttributeList(1)
-	if err != nil {
-		return err
-	}
-	pin.Pin(&child[0])
-	defer pin.Unpin()
-	defer attrs.Delete()
-	if err := attrs.Update(windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST, unsafe.Pointer(&child[0]), unsafe.Sizeof(child)); err != nil {
-		return fmt.Errorf("limit inherited browser handles: %w", err)
-	}
 	var info windows.ProcessInformation
-	startup := windows.StartupInfoEx{ProcThreadAttributeList: attrs.List()}
-	startup.Cb = uint32(unsafe.Sizeof(startup))
-	flags := uint32(windows.CREATE_SUSPENDED | windows.EXTENDED_STARTUPINFO_PRESENT)
-	if err := windows.CreateProcess(app, line, nil, nil, true, flags, nil, nil, &startup.StartupInfo, &info); err != nil {
+	startup := windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{}))}
+	if err := windows.CreateProcess(app, line, nil, nil, false, windows.CREATE_SUSPENDED, nil, nil, &startup, &info); err != nil {
 		return err
 	}
-	closeHandle(&child[0])
-	closeHandle(&child[1])
 	defer closeHandle(&info.Thread)
 	started := false
 	defer func() {
@@ -174,12 +144,8 @@ func (b *ManagedBrowser) start(ctx context.Context, args []string, extensionDir,
 		return err
 	}
 	closeHandle(&info.Thread)
-	p := &browserProcess{
-		job:      job,
-		commands: os.NewFile(uintptr(commandHandle), "DevTools command pipe"),
-		replies:  os.NewFile(uintptr(replyHandle), "DevTools reply pipe"),
-	}
-	job, commandHandle, replyHandle = 0, 0, 0
+	p := &browserProcess{job: job}
+	job = 0
 	started = true
 	b.PID = int(info.ProcessId)
 	b.stop = p.stop
@@ -187,24 +153,14 @@ func (b *ManagedBrowser) start(ctx context.Context, args []string, extensionDir,
 
 	startupCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	loaded := make(chan error, 1)
-	go func() { loaded <- p.loadAndOpen(extensionDir, extensionID, startURL) }()
-	select {
-	case err = <-loaded:
-		if err == nil {
-			select {
-			case <-b.done:
-				err = errors.New("browser exited during private DevTools startup")
-			default:
-				return nil
-			}
-		}
-	case <-startupCtx.Done():
-		err = fmt.Errorf("browser did not respond on its private DevTools pipe: %w", startupCtx.Err())
-	case <-b.done:
-		err = errors.New("browser exited during private DevTools startup")
+	endpoint, err := waitForDevTools(startupCtx, portFile, b.done)
+	if err == nil {
+		err = loadAndOpen(startupCtx, endpoint, extensionDir, extensionID, startURL)
 	}
-	return errors.Join(err, b.Close())
+	if err != nil {
+		return errors.Join(err, b.Close())
+	}
+	return nil
 }
 
 func closeHandle(handle *windows.Handle) {
@@ -217,18 +173,50 @@ func closeHandle(handle *windows.Handle) {
 func (p *browserProcess) wait(process windows.Handle, done chan struct{}) {
 	windows.WaitForSingleObject(process, windows.INFINITE)
 	_ = p.stop()
-	p.commands.Close()
-	p.replies.Close()
 	windows.CloseHandle(process)
 	close(done)
 }
 
-func (p *browserProcess) loadAndOpen(extensionDir, extensionID, startURL string) error {
-	reader := bufio.NewReaderSize(p.replies, 64<<10)
+func waitForDevTools(ctx context.Context, portFile string, done <-chan struct{}) (string, error) {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		data, err := os.ReadFile(portFile)
+		if err == nil {
+			portLine, path, ok := strings.Cut(strings.TrimSpace(string(data)), "\n")
+			if ok && path != "" {
+				port, err := strconv.ParseUint(strings.TrimSpace(portLine), 10, 16)
+				if err != nil || port == 0 || !strings.HasPrefix(path, "/devtools/browser/") {
+					return "", errors.New("invalid browser endpoint in DevToolsActivePort")
+				}
+				endpoint := url.URL{Scheme: "ws", Host: "127.0.0.1:" + strconv.FormatUint(port, 10), Path: path}
+				return endpoint.String(), nil
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("read DevToolsActivePort: %w", err)
+		}
+		select {
+		case <-done:
+			return "", errors.New("browser exited before publishing DevToolsActivePort")
+		case <-ctx.Done():
+			return "", fmt.Errorf("wait for DevToolsActivePort: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func loadAndOpen(ctx context.Context, endpoint, extensionDir, extensionID, startURL string) error {
+	conn, _, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{
+		HTTPClient: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	})
+	if err != nil {
+		return fmt.Errorf("open loopback DevTools WebSocket: %w", err)
+	}
+	defer conn.CloseNow()
 	var extension struct {
 		ID string `json:"id"`
 	}
-	if err := p.startupCommand(reader, 1, "Extensions.loadUnpacked", map[string]string{"path": extensionDir}, &extension); err != nil {
+	if err := startupCommand(ctx, conn, 1, "Extensions.loadUnpacked", map[string]string{"path": extensionDir}, &extension); err != nil {
 		return err
 	}
 	if extension.ID != extensionID {
@@ -237,7 +225,7 @@ func (p *browserProcess) loadAndOpen(extensionDir, extensionID, startURL string)
 	var target struct {
 		ID string `json:"targetId"`
 	}
-	if err := p.startupCommand(reader, 2, "Target.createTarget", map[string]string{"url": startURL}, &target); err != nil {
+	if err := startupCommand(ctx, conn, 2, "Target.createTarget", map[string]string{"url": startURL}, &target); err != nil {
 		return err
 	}
 	if target.ID == "" {
@@ -246,23 +234,15 @@ func (p *browserProcess) loadAndOpen(extensionDir, extensionID, startURL string)
 	return nil
 }
 
-func (p *browserProcess) startupCommand(reader *bufio.Reader, id int, method string, params map[string]string, result any) error {
-	frame, err := json.Marshal(struct {
+func startupCommand(ctx context.Context, conn *websocket.Conn, id int, method string, params map[string]string, result any) error {
+	if err := wsjson.Write(ctx, conn, struct {
 		ID     int               `json:"id"`
 		Method string            `json:"method"`
 		Params map[string]string `json:"params"`
-	}{id, method, params})
-	if err != nil {
-		return fmt.Errorf("encode %s: %w", method, err)
-	}
-	if _, err := p.commands.Write(append(frame, 0)); err != nil {
-		return fmt.Errorf("send %s on the private DevTools pipe: %w", method, err)
+	}{id, method, params}); err != nil {
+		return fmt.Errorf("send %s: %w", method, err)
 	}
 	for {
-		frame, err := reader.ReadSlice(0)
-		if err != nil {
-			return fmt.Errorf("read %s reply on the private DevTools pipe: %w", method, err)
-		}
 		var reply struct {
 			ID     int             `json:"id"`
 			Result json.RawMessage `json:"result"`
@@ -271,8 +251,8 @@ func (p *browserProcess) startupCommand(reader *bufio.Reader, id int, method str
 				Message string `json:"message"`
 			} `json:"error"`
 		}
-		if err := json.Unmarshal(frame[:len(frame)-1], &reply); err != nil {
-			return fmt.Errorf("decode %s reply: %w", method, err)
+		if err := wsjson.Read(ctx, conn, &reply); err != nil {
+			return fmt.Errorf("read %s reply: %w", method, err)
 		}
 		if reply.ID != id {
 			continue

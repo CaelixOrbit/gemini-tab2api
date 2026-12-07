@@ -48,7 +48,7 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 - 用户数据根目录：Windows 取 `%LocalAppData%`，macOS 取 `~/Library/Application Support`，Linux 取 `$XDG_DATA_HOME`（缺省 `~/.local/share`）。
 - 浏览器 Profile 隔离：在各自环境目录下按浏览器类型存放于 `profiles/chrome/` 与 `profiles/edge/`，绝不复用或读取用户日常浏览器的 Profile。
 - 启动顺序约束：先取得 OS 级单实例锁，再加载配置、绑定回环端口、解包内嵌扩展并写入当前环境的 `bridge-bootstrap.json`，最后拉起浏览器。若端口被占用则直接报错退出。
-- Windows MVP 先让受管 Chromium 在隔离 Profile 打开空白页。启动使用 `--remote-debugging-pipe`，只继承两根匿名管道的子端，并保留 `--enable-unsafe-extension-debugging` 以兼容要求该开关的版本。通过 `Extensions.loadUnpacked` 装入已解包扩展并核对扩展 ID，再创建 Gemini 标签供用户手动登录。此后不再发出 DevTools 命令，父端句柄保留至浏览器退出或清理。私有管道与业务 WebSocket 分离，不监听调试 TCP 端口；启动握手失败即报错退出。
+- Windows MVP 分两阶段启动。当前环境无 `profile_ready` 或指定 `--login` 时，先用隔离 Profile 打开不启用调试的 Gemini 窗口，让用户手动登录 Google；浏览器正常退出后写入空标记。第二阶段用同一 Profile 启动受管 Chromium，从 `DevToolsActivePort` 取得回环 WebSocket 地址，通过 `Extensions.loadUnpacked` 装入扩展并核对 ID，再用 `Target.createTarget` 打开 Gemini。随后立即断开调试 WebSocket，不再发送 CDP 命令；监听由浏览器持有，随浏览器退出回收，与业务 WebSocket 分离。启动握手失败即回收进程并报错。
 
 ## 2. 安全边界与本地认证协议
 
