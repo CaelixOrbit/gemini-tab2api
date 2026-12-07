@@ -48,7 +48,7 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 - 用户数据根目录：Windows 取 `%LocalAppData%`，macOS 取 `~/Library/Application Support`，Linux 取 `$XDG_DATA_HOME`（缺省 `~/.local/share`）。
 - 浏览器 Profile 隔离：在各自环境目录下按浏览器类型存放于 `profiles/chrome/` 与 `profiles/edge/`，绝不复用或读取用户日常浏览器的 Profile。
 - 启动顺序约束：先取得 OS 级单实例锁，再加载配置、绑定回环端口、准备扩展与当前环境的 `bridge-bootstrap.json`，最后拉起浏览器。若端口被占用则直接报错退出。
-- Windows MVP 默认优先 Edge，用 `--load-extension` 自动加载解包扩展，15 秒内未连上网关则退出。`--browser chrome` 只用三个基础参数启动 Chrome；3 秒未连上时复制扩展目录并提示首次手动加载，等待连接或浏览器退出。Chrome 后续由同一 Profile 自动加载。启动命令不携带调试或自动化参数，以避免触发 BotGuard。
+- Windows MVP 默认优先 Edge，缺失时使用 Chrome。两者都只用三个基础参数启动；3 秒未连上时复制扩展目录，并提示在对应扩展页（Edge 为 `edge://extensions`，Chrome 为 `chrome://extensions`）开启开发者模式、手动加载一次，随后继续等待连接或浏览器退出。后续由同一 Profile 自动加载。启动命令不携带调试或自动化参数，以避免触发 BotGuard。
 
 ## 2. 安全边界与本地认证协议
 

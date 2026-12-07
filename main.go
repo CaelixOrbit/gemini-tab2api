@@ -141,7 +141,7 @@ func run(ctx context.Context, dev bool, browserOverride string) error {
 	if err := storage.SyncExtension(e.ExtensionDir, assets, bootstrap); err != nil {
 		return fmt.Errorf("unpack extension: %w", err)
 	}
-	managed, err := platform.LaunchBrowser(ctx, browser, e.ProfileDir(kind), e.ExtensionDir, platform.GeminiAppURL)
+	managed, err := platform.LaunchBrowser(ctx, browser, e.ProfileDir(kind), platform.GeminiAppURL)
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}
@@ -149,11 +149,7 @@ func run(ctx context.Context, dev bool, browserOverride string) error {
 		return err
 	}
 
-	connectTimeout := 15 * time.Second
-	if browser.Kind == platform.BrowserChrome {
-		connectTimeout = 3 * time.Second
-	}
-	deadline := time.NewTimer(connectTimeout)
+	deadline := time.NewTimer(3 * time.Second)
 	defer deadline.Stop()
 	poll := time.NewTicker(100 * time.Millisecond)
 	defer poll.Stop()
@@ -168,13 +164,14 @@ func run(ctx context.Context, dev bool, browserOverride string) error {
 			if server.IsExtensionConnected() {
 				continue
 			}
-			if browser.Kind == platform.BrowserEdge {
-				return errors.Join(errors.New("Edge extension did not connect within 15 seconds"), managed.Close())
-			}
 			if err := platform.CopyToClipboard(e.ExtensionDir); err != nil {
 				fmt.Println(e.ExtensionDir)
 			}
-			fmt.Println("首次使用 Chrome 请在浏览器打开 chrome://extensions，开启右上角【开发者模式】，点击【加载已解压的扩展程序】并粘贴路径（仅首次需要，后续启动将自动加载）")
+			browserName, extensionsPage := "Chrome", "chrome://extensions"
+			if browser.Kind == platform.BrowserEdge {
+				browserName, extensionsPage = "Edge", "edge://extensions"
+			}
+			fmt.Printf("首次使用 %s 请在浏览器打开 %s，开启右上角【开发者模式】，点击【加载已解压的扩展程序】并粘贴路径（仅首次需要，后续启动将自动加载）\n", browserName, extensionsPage)
 			fmt.Println("加载后请刷新 Gemini 标签页。")
 			poll.Reset(500 * time.Millisecond)
 		}

@@ -77,7 +77,7 @@ type ManagedBrowser struct {
 	closeErr  error
 }
 
-func LaunchBrowser(ctx context.Context, browser BrowserExecutable, profileDir, extensionDir, startURL string) (*ManagedBrowser, error) {
+func LaunchBrowser(ctx context.Context, browser BrowserExecutable, profileDir, startURL string) (*ManagedBrowser, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -91,15 +91,8 @@ func LaunchBrowser(ctx context.Context, browser BrowserExecutable, profileDir, e
 		"--user-data-dir=" + profileDir,
 		"--no-first-run",
 		"--no-default-browser-check",
+		startURL,
 	}
-	if browser.Kind == BrowserEdge {
-		path, err := filepath.Abs(extensionDir)
-		if err != nil {
-			return nil, err
-		}
-		args = append(args, "--load-extension="+path)
-	}
-	args = append(args, startURL)
 	b := &ManagedBrowser{
 		Kind:       browser.Kind,
 		Path:       browser.Path,
