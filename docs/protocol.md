@@ -1,0 +1,289 @@
+# Gemini 网页桥接技术协议
+
+本文档为 `gemini-tab2api` 的核心架构与通信契约规范，供 **Go 网关（Wails 后端）**、**WXT 浏览器扩展** 及 **托管浏览器管理模块** 共同遵循。项目定位为纯本机（`127.0.0.1`）高性能编程 Agent 桥接器，采用全新轻量化设计，无历史兼容包袱。
+
+## 1. 总体架构与双环境隔离
+
+### 1.1 系统拓扑与数据流
+
+```text
+OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
+                                       │ 本机 WebSocket (/ws)
+                                       ▼
+                              MV3 Background SW
+                                       │ Chromium 扩展 Port / 顶层文档
+                                       ▼
+                               Content Script (ISOLATED)
+                                  │ 操作输入框、发送/停止按钮
+                                  └──── MAIN Hook（响应旁读）◄── 页面自身 Fetch / XHR ──► Gemini Web
+```
+
+**核心设计原则：**
+
+1. **零凭证提取**：受管浏览器是唯一持有 Google 登录态并访问 Gemini 会话的组件。不读取 Cookie、不提取网页内部 Token，所有同源鉴权均由浏览器原生托管。
+2. **原生发包与无侵入旁读**：由受管页面自身发起请求；注入页面主世界的 `MAIN Hook` 旁路读取原始响应流并经 `window.postMessage` 递交给隔离环境的 `Content Script`，完整保留未渲染的 Markdown 与 LaTeX 源码。
+3. **单一状态中枢**：`Background SW` 负责维护标签页池与租约调度；Go 网关负责多轮上下文路由、工具调用编解码、OpenAI 协议序列化及 SQLite 路由索引持久化。
+
+### 1.2 代码模块划分
+
+| 模块路径 | 核心职责 |
+| :--- | :--- |
+| `internal/storage` | 读写明文 `config.json` 静态设置；使用纯 Go 驱动 `modernc.org/sqlite` 管理多轮会话路由指针与轻量请求摘要。 |
+| `internal/platform` | 跨平台（Windows / macOS / Linux）Chromium 浏览器探测与托管。`auto` 模式优先探测 Chrome，缺失时自动回退至预装 Edge；通过进程树绑定（Windows Job Object / Unix 进程组）确保主程序退出时干净回收托管浏览器，并支持无重启窗口前后台句柄切换。 |
+| `internal/gateway` | 基于 Go 标准库与 `github.com/coder/websocket` 提供 OpenAI HTTP/SSE 接口、本地 WebSocket 调度中心、内存并发锁与有界等待队列、以及工具编解码。 |
+| `extension/` | 基于 WXT 构建的 Chrome/Edge 通用 MV3 扩展。构建产物 `extension/.output/chrome-mv3/` 内嵌进发行版单文件可执行程序，运行期解包至环境私有目录，**构建产物内不含任何密钥**。 |
+| `frontend/` & Wails v3 | React/TypeScript 桌面控制面板与系统托盘，通过 Wails 绑定读取脱敏状态、一键复制 `api_key`、调整 `max_warm_tabs` 等配置及唤起托管登录窗口。 |
+
+### 1.3 轻量双环境运行分流（`prod` / `dev`）
+
+为避免日常调试开发抢占正式环境端口或覆盖登录态，程序入口支持通过 `--dev` 参数（或调试构建标志）切换运行目录，无需独立重型框架：
+
+| 隔离项 | 生产环境（默认 `prod`） | 开发调试（`--dev`） |
+| :--- | :--- | :--- |
+| **默认监听端点** | `http://127.0.0.1:18765` | `http://127.0.0.1:28765` |
+| **状态根目录** | `<用户数据目录>/GeminiTab2API/prod/` | `<用户数据目录>/GeminiTab2API/dev/` |
+| **OS 单实例锁** | `gemini-tab2api-prod` | `gemini-tab2api-dev` |
+| **扩展发现方式** | 读取本环境解包扩展内的私有 `bridge-bootstrap.json` | 同左（独立目录与独立密钥） |
+
+- 用户数据根目录：Windows 取 `%LocalAppData%`，macOS 取 `~/Library/Application Support`，Linux 取 `$XDG_DATA_HOME`（缺省 `~/.local/share`）。
+- 浏览器 Profile 隔离：在各自环境目录下按浏览器类型存放于 `profiles/chrome/` 与 `profiles/edge/`，绝不复用或读取用户日常浏览器的 Profile。
+- 启动顺序约束：先取得 OS 级单实例锁，再加载配置、绑定端口并拉起浏览器。若端口被占用则直接报错退出。
+
+## 2. 安全边界与本地认证协议
+
+### 2.1 Gateway ↔ Extension 私有化部署与单步密钥认证
+
+1. **无密钥通用包**：嵌入发行版可执行文件内的扩展包不包含任何硬编码密钥或端口配置。
+2. **动态生成凭据**：网关初始化当前环境时，使用密码学安全随机数生成器（CSPRNG）生成：
+   - 环境安装 UUID（`instanceId`）
+   - 受管浏览器 Profile UUID（`profileId`）
+   - 256 位本地配对密钥 `pairingKey`（64 位小写 hex）
+3. **私有 Bootstrap 注入**：程序启动后将通用扩展解包至当前环境私有目录，原子写入受当前桌面用户 ACL 保护的 `bridge-bootstrap.json`：
+   ```json
+   {
+     "protocol": 1,
+     "env": "prod",
+     "instanceId": "9ea55198-5a0d-4ada-83c6-ed4c12af3676",
+     "profileId": "e261bb84-d606-4777-b67d-53c697dec115",
+     "wsUrl": "ws://127.0.0.1:18765/ws",
+     "pairingKey": "<64-hex-chars>"
+   }
+   ```
+   该文件仅由 `Background SW` 通过 `runtime.getURL("bridge-bootstrap.json")` 读取，严禁列入 `web_accessible_resources`，不暴露给 `Content Script` 或任何网页。
+4. **单步密钥认证**：
+   - WebSocket 仅监听回环地址 `127.0.0.1`，握手时强制校验 `Origin` 必须匹配已登记的 `chrome-extension://<extensionId>`。
+   - 扩展连接后直接发送 `ext:hello` 携带 `pairingKey`、`instanceId`、`profileId` 与 `capabilities`；网关使用常量时间比对（`crypto/subtle.ConstantTimeCompare`）校验通过后，分配本次连接 UUID `connectionId` 并回复 `gw:hello_ack`（总超时 `5 s`）。
+
+### 2.2 OpenAI HTTP 接口鉴权
+
+- 初始化时自动生成高熵随机 `api_key`（独立于扩展配对密钥）存入 `config.json`，并在桌面 GUI 面板中提供一键复制按钮，防止本机其他网页跨站调用本地端口。
+- `/v1/models` 与 `/v1/chat/completions` 统一强制校验 `Authorization: Bearer <api_key>` 请求头，采用常量时间比对。
+- 仅绑定 `127.0.0.1`，不开放 CORS。日志与内存历史严禁输出 Bearer Token、配对密钥、对话原文、附件内容或工具参数。
+
+## 3. Gemini 网页交互与原始流截取
+
+### 3.1 页面交互流程（Content Script）
+
+1. **前置检查与动态模型探测**：
+   - **登录态**：若页面跳转至 `https://accounts.google.com/` 或存在可见登录按钮，立即通知后台进入 `gemini_login_required` (401) 状态。
+   - **登录就绪与可用模型探测**：检测到跳转回 Gemini 且输入框就绪时，扩展展开一次模型下拉菜单（`bard-mode-menu-button`），扫描所有可点击的 `menuitemradio` 选项（过滤不可用及升级引导项）并映射为标准桥接模型 ID 列表 `availableModels`，随后立即向后台主动推送 `ext:status`（`access: "ready"`, `availableModels`）。
+   - **账号限制**：若导航至 `https://myaccount.google.com/restrictions/...`，触发受限闩锁，清空队列并拒绝新请求（`gemini_account_restricted`, 403），引导用户在可见窗口中处理。
+2. **模型与思考档位按需选择**：
+   - 先读取当前页面模型胶囊显示的模型与思考档位状态，**若已与目标模型及档位一致，直接跳过下拉菜单操作**。
+   - 仅在需要切换时展开 `bard-mode-menu-button` 菜单，通过 `data-test-id` 或名称选中目标模型与思考档位并确认 `aria-checked="true"`。若页面无此选项则返回错误，绝不静默降级为 Auto。
+3. **附件上传**：
+   - 定位 `.ql-editor[contenteditable]` 所属输入区的上传组件与隐藏 `<input type="file">`（若分离为媒体与文档双控件，则按 MIME 自动分流）。
+   - 通过 `DataTransfer` 挂载 `File` 列表并触发 `input` 与 `change` 事件，轮询核验预览卡片数量、文件名及缩略图就绪且无 loading 指示器（超时 `60 s`）。
+4. **文本注入与提交**：
+   - 确认输入框无残留草稿后写入文本，定位唯一可用发送按钮并触发点击。
+
+### 3.2 MAIN Hook 响应旁读与流解析
+
+`MAIN Hook` 在页面主世界重写 `window.fetch` 与 `XMLHttpRequest`：保持原调用与返回值不变，通过 `response.clone()`（流式 `TextDecoder`）或 XHR `responseText` 增量截取响应，仅向 `location.origin` 发送 `window.postMessage` 事件（过滤一切敏感请求头与凭证）。
+
+- **主路径（MVP 必选）：`processSession`（Protobuf over Base64 流）**
+  - 匹配条件：`origin + pathname === "https://geminiweb-pa.clients6.google.com/v1/processSession"` 的 2xx `GET` 响应。
+  - 解析规则：增量扫描双引号字符串（单串上限 `4 MiB`），反转义并 `atob` 解码为二进制后，沿 Protobuf wire 路径 `2 → 7 → 1 → 4 → 4 → 5 → 2 → 1` 提取 `length-delimited` 字节流并以严格 UTF-8 解码为累计正文快照（该路径仅含正文，不含思考过程）。
+- **预留兼容扩展位：`StreamGenerate`（长度分帧 JSON 流，首版暂不实现）**
+  - 扩展内部消息保留 `endpoint` 枚举字段以便后续扩展。若未来需兼容未切流账号，可按需挂载 `hostname === "gemini.google.com"` 且路径匹配 `/StreamGenerate/i` 的解析器（剥离 `)]}'` 前缀与 `^(\d+)\r?\n` 长度帧，从 `wrb.fr` 提取正文及思考字段）。
+
+### 3.3 尾部观察缓冲与链接防篡改暂扣（Reply Buffer）
+
+针对 Gemini 网页端在流式生成过程中会对末尾 URL 进行自动补全和超链接改写的特性，输出缓冲器对累计正文快照执行轻量边界保护：
+
+- **尾部观察窗口**：保留最末尾 `64` 个 UTF-16 单元留在本地缓冲队列中暂不发出，仅释放前面的稳定前缀，并通过 `Intl.Segmenter` 对齐至字素簇（Grapheme Cluster）边界。
+- **仅针对链接与 URL 扫描**：缓冲扫描器**只识别 Markdown 链接 `[...](...)` 与裸 `http(s)://` 网址**（不扫描 `$` 数学公式或代码块，彻底防止代码变量如 `$PATH`、`$var` 误触发卡顿）。若观察窗口内存在未闭合的 `[` 或未结束的 `http(s)://`，将切分点回退至该链接起始位置之前暂扣，待闭合括号 `)`、空格或换行出现后再整条放行。
+- **防死锁上限与历史微调容错**：当代码数组下标等普通方括号导致未闭合长度超过 `512` 字符时，强制解除暂扣并放行；若 Gemini 在生成后期微调了已发出的历史前缀，直接忽略前缀差异并继续推进偏移量，不中断报错。
+- **终态释放**：请求完成时执行 `flush()` 释放缓冲队列中的全部剩余文本。
+
+### 3.4 完成判定条件
+
+仅信任原始网络流作为正文来源，不抓取网页渲染后的 DOM 文本。当 `processSession` 已获得有效正文快照，页面停止生成按钮消失进入 `idle` 状态，且已观测到传输 `load` 或停止按钮出现过，经过 `120 ms` 轻量防抖确认稳定后执行 `flush` 并结束本轮生成；若超时仍未捕获到有效网络输出，直接收敛报错（`gemini_reply_timeout` / `gemini_reply_unavailable`）。
+
+## 4. 附件处理、长文本转文件与客户端工具调用
+
+### 4.1 附件归一化与大小预算
+
+- **仅支持内联 Base64 附件**：解析 `messages[].content` 中的 `text`、`image_url`（仅接受 `data:image/...;base64,...`，支持 PNG/JPEG/WebP/GIF 并校验文件头魔数）与 `file`（支持标准 Base64 / Data URI，校验显示文件名合法性）。明确拒绝 `http(s)://` 远程图片链接与 `file_id`（返回 `400`），网关不主动发起外网附件下载。
+- **全局字节预算**：HTTP 请求体上限 `64 MiB`；单次派发所有附件解码后总计上限 `32 MiB`；序列化后的 WebSocket 下行消息上限 `60 MiB`。
+
+### 4.2 长 Prompt 自动转单个 `.txt` 附件
+
+- 当逻辑 Prompt（含工具定义与历史对话）的 UTF-8 字节数超过 `max_inline_prompt_bytes`（默认 `128,000`，即 128 KB）时，网关将超长上下文合并打包为**单个**虚拟附件 `bridge-context.txt`（续聊时命名为 `ctx-<requestId前12位SHA256>.txt`），网页输入框仅保留简短读取指令，确保完整上下文无损直达 Gemini 且避免多文件上传耗时。
+
+### 4.3 客户端工具调用（`tool_calls`）编解码协议
+
+网页版 Gemini 不直接接收 OpenAI `tools` 参数，网关通过结构化 XML/CDATA 提示词注入工具定义，并在流式输出中拦截解析模型生成的调用块（工具执行完全由客户端负责，网关与扩展绝不在本地执行任何工具）：
+
+1. **下发格式**：将本轮允许的 `function` 列表序列化为 JSON 放入 `<functions><![CDATA[...]]></functions>`，历史对话放入 `<conversation>`（包含 `<previous_tool_call>` 与 `<tool_result>`），要求模型在需要调用工具时，于可见正文中独占行输出带有本轮 `requestId` 隔离标签的调用块：
+   ```text
+   <bridge_tool_calls_2028d560-02a5-4f8c-8d51-934a3cbca012>
+   <call name="summarize">
+   <arg name="topic" type="string"><![CDATA[line one
+   line two]]></arg>
+   <arg name="options" type="json"><![CDATA[{"short":true}]]></arg>
+   </call>
+   </bridge_tool_calls_2028d560-02a5-4f8c-8d51-934a3cbca012>
+   ```
+2. **流式状态机解析**：
+   - `ToolCallParser` 仅监控正文通道（思考通道不解析工具标签）。
+   - 检测到 `<bridge_tool_calls_<requestId>>` 开标签后进入缓冲态（单块上限 `1 MiB`），直至匹配到对应的闭标签后执行严格解析：校验函数名在白名单内、调用数量符合 `tool_choice` 与 `parallel_tool_calls` 约束、`type="json"` 参数为合法 JSON 值。
+   - 解析通过后，为每条调用生成 `call_<32位随机hex>`，序列化为标准 OpenAI `tool_calls` 增量下发，并将终止原因设为 `finish_reason: "tool_calls"`。
+
+## 5. 多轮会话路由与存储设计
+
+### 5.1 四元组统一路由协议
+
+网页精确会话 URL（`https://gemini.google.com/app/<id>`）是可靠续聊的路由锚点。网关不存储聊天原文，而是统一使用四元组联合键 **`(profile_id, tools_hash, namespace_id, prefix_hash) → conversation_url`** 定位现有会话：
+
+1. **联合定位键定义**：
+   - **`profile_id`**：当前使用的受管浏览器 Profile 标识，确保账号级物理隔离。
+   - **`tools_hash`**：本轮传入 `tools` 列表（含 `tool_choice`）规范化序列化后的 SHA-256 哈希；无工具时固定为 `"none"`。**故意将模型与思考档位排除在路由键之外**，使对话中途切换模型或思考强度时能原地复用当前标签页直接增量续聊；而一旦工具列表增减则自动新开干净对话，杜绝旧对话残留工具定义引发调用幻觉。
+   - **`namespace_id`**：从请求提取的客户端会话命名空间（`X-Bridge-Session-Id` 记为 `"sid:<val>"`，`prompt_cache_key` 记为 `"pc:<val>"`，未传任何 ID 时统一归一化为空字符串 `""`），使无状态客户端与带 ID 客户端走完全同一套查询逻辑。
+   - **`prefix_hash`**：本轮新增消息**之前**全部历史消息（含 `system` 设定、历史对话与工具调用/结果）序列化后的 64 位 SHA-256 哈希指纹。
+
+2. **匹配、内存并发锁定与标签页池生命周期**：
+   - **命中空闲会话（增量续聊）**：查询 `(profile_id, tools_hash, namespace_id, prefix_hash)` 命中状态为 `ready` 且未被内存锁占用的对话记录时，直接路由至对应的 `conversation_url` 并**仅发送新增增量消息**（若本轮模型或思考档位与上次不同，在页面原地切换后发送）。
+   - **分支并存与并发隔离**：主 Agent 与并发子 Agent（如共享同一 `prompt_cache_key` 的多个 `explore` 任务）因历史消息前缀不同，各自生成独立的 `prefix_hash`，天然隔离到不同网页标签页互不干扰；用户在客户端修改历史消息时亦自动开启新分支且**绝不关闭或销毁同命名空间下的旧标签页**。
+   - **目标 URL 忙碌自动分叉**：并发互斥锁由 Go 网关在内存中维护（`map[string]bool`），粒度绑定在具体的 `conversation_url` 上。同一命名空间下的不同分支可在 `max_concurrency` 配额内完全并行执行；若极短时间内多个请求命中完全相同的四元组且目标 `conversation_url` 正被占用，后到请求自动跳过复用并**新开一个空白对话标签页并发执行**（仅当客户端通过 `X-Bridge-Session-Id` 显式要求严格单会话锁时才返回 HTTP `409`）。
+   - **可配置标签页池上限（LRU 淘汰与恢复）**：单 Profile 活跃浏览器标签页上限由 `config.json` 中的 `max_warm_tabs` 控制（默认 `8`，可在桌面 GUI 面板中随时调整并热生效）。当需要新开对话且活跃标签页达到上限时，按 LRU 策略自动关闭最久未活动的**空闲**标签页以释放内存；因 `conversation_url` 仍持久化在 SQLite 中（保留 `7` 天自动过期清理），后续若再次命中该分支，在池中重新导航打开该 URL 即可无缝恢复。
+   - **指针原子推进**：本轮请求成功完成后，在短事务内将 `(profile_id, tools_hash, namespace_id, new_full_hash)` 指向该 `conversation_url`（其中 `new_full_hash` 为包含本轮新发消息与模型回复的完整历史哈希）。
+
+### 5.2 SQLite 数据库结构（`state.sqlite3`）
+
+运行期并发锁定全收归 Go 内存管理，SQLite 仅保存轻量路由映射与摘要日志，初始化强制执行：
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+```
+
+**事务规范**：所有数据库写入必须在短事务内完成，**严禁在持有数据库事务期间等待网络 I/O、WebSocket 响应或 UI 操作**。成功响应的路由指针必须在向客户端发送 HTTP 成功终帧**之前**提交。
+
+| 表名 | 核心字段与索引说明 |
+| :--- | :--- |
+| `conversations` | `conversation_id` (PK), `profile_id`, `conversation_url`, `model`, `effort`, `state` (`ready`/`retired`), `created_at`, `updated_at`。建 `UNIQUE(profile_id, conversation_url)`。 |
+| `route_pointers` | `(profile_id, tools_hash, namespace_id, prefix_hash)` 联合主键，`conversation_id` (FK), `previous_tool_call_ids_json`, `updated_at`。仅存哈希指纹与 URL 映射，不存聊天原文，启动/空闲时自动清理超过 `7` 天的过期记录。 |
+| `request_log` | `request_id` (PK), `model`, `effort`, `stream`, `http_status`, `error_code`, `duration_ms`, `created_at`。仅存脱敏统计摘要供 GUI 面板查看，定期清理超过 `request_log_retention_days` 的记录。 |
+
+### 5.3 静态配置文件（`config.json`）
+
+```json
+{
+  "schema_version": 1,
+  "listen_host": "127.0.0.1",
+  "port": 18765,
+  "api_key": "<auto-generated-high-entropy-key>",
+  "browser": "auto",
+  "browser_path": "",
+  "browser_mode": "hidden",
+  "start_on_login": false,
+  "max_concurrency": 6,
+  "max_queued": 6,
+  "max_warm_tabs": 8,
+  "queue_timeout_ms": 30000,
+  "run_timeout_ms": 330000,
+  "default_model": "gemini-4-neon",
+  "default_effort": "high",
+  "max_inline_prompt_bytes": 128000,
+  "max_context_size": 800000,
+  "request_log_retention_days": 30
+}
+```
+
+## 6. Gateway ↔ Extension 完整通信协议与浏览器生命周期
+
+### 6.1 WebSocket 消息格式与生命周期
+
+- **传输规范**：单条完整的 WebSocket Text Frame 对应一个 UTF-8 JSON 对象（不支持二进制帧与批量数组）。每环境同一时刻仅允许一个活跃的 Profile 连接；若同 Profile 重连，先使旧 `connectionId` 失效并终止其未完成请求，再接纳新连接。
+- **心跳保活**：网关每 `20 s` 发送带递增正整数 `nonce` 的 `gw:ping`，SW 必须回复相同 `nonce` 的 `ext:pong`；超过 `60 s` 未收到匹配 `pong` 则主动断开并触发指数退避重连（`1 s` 起步，最大 `60 s`，带随机抖动）。
+- **终态唯一性**：基于本机 TCP/WebSocket 原生有序传输，每个 `requestId` 下的流式增量结束后，必须以 `ext:stream_done`、`ext:stream_error` 或 `ext:request_cancelled` 之一作为唯一终态收尾。
+
+| 方向 / 消息 `type` | 载荷字段定义（`?` 表示可选省略） |
+| :--- | :--- |
+| **E→G `ext:hello`** | `protocol: 1`, `env: "prod" \| "dev"`, `instanceId: string`, `profileId: string`, `pairingKey: string`, `capabilities: string[]`（`resumeConversations`, `inlineAttachments`, `reasoningDeltas`） |
+| **G→E `gw:hello_ack`** | `connectionId: string`, `capabilities: string[]`（双方交集）, `limits: { maxConcurrency, maxQueued, maxWarmTabs, maxChatBytes, maxReplyBytes, queueTimeoutMs, runTimeoutMs }` |
+| **G→E `gw:get_status`** | 无额外字段（请求主动上报一次标签页池状态） |
+| **E→G `ext:status`** | `access: "unknown" \| "ready" \| "login_required" \| "restricted"`, `availableModels?: string[]`, `tabs: { id: number, state: "opening" \| "idle" \| "leased" \| "releasing" \| "quarantined", conversationUrl?: string }[]` |
+| **G→E `gw:ping` / E→G `ext:pong`** | `nonce: number` |
+| **G→E `gw:chat_request`** | `requestId: string`, `model: string`, `reasoningEffort: string`, `prompt: string`, `attachments?: { filename, mediaType, base64 }[]`, `conversationUrl?: string` |
+| **G→E `gw:abort_request`** | `requestId: string`（幂等取消指令） |
+| **E→G `ext:stream_delta`** | `requestId: string`, `channel: "thinking" \| "text"`, `delta: string`, `conversationUrl?: string` |
+| **E→G `ext:stream_done`** | `requestId: string`, `source: "network"`, `conversationUrl?: string`, `metadata?: { chat_id?, response_id?, choice_id? }` |
+| **E→G `ext:stream_error`** | `requestId: string`, `code: string`, `message: string`, `httpStatus?: number`, `retryAfterSec?: number` |
+| **E→G `ext:request_cancelled`** | `requestId: string`（响应 `gw:abort_request` 的唯一取消终态） |
+
+### 6.2 扩展内部三层通信（SW ↔ Content ↔ MAIN）
+
+- **SW ↔ Content Script**：使用长连接顶层 Port（`chrome.runtime.connect({ name: "gemini-tab2api-tab" })`），通过 `port.sender.{tab.id, frameId, documentId, url}` 校验顶层文档身份，杜绝跨 iframe 或非受管标签页伪造消息。消息包含 `tab:ready`、`run_chat`、`abort_chat` 与 `tab:event`。
+- **MAIN Hook ↔ Content Script**：使用 `window.postMessage` 通信并严格校验 `event.source === window` 与 `event.origin === location.origin`，事件格式为 `{ source: "__GEMINI_TAB2API_NET__", id, endpoint: "process_session" | "stream_generate", transport: "fetch" | "xhr", phase: "request" | "chunk" | "snapshot" | "end", ... }`。
+
+### 6.3 并发队列、背压与取消收敛
+
+- **单入口背压**：Go 网关作为唯一的请求准入与等待队列（FIFO，默认最大并发 `6`、最大排队 `6`）。在解码或序列化内联 Base64 附件前先预留并发名额与全局内存预算（默认工作集上限 `256 MiB`），超限立即返回 `429 bridge_busy` 或 `413`。
+- **取消收敛路径**：当 OpenAI 客户端断开（`context.Done()`）时，网关立即取消排队或附件编码任务；若请求已在扩展中执行，则发送一次 `gw:abort_request` 并将内存租约标记为 `cancelling`，保留槽位占用直至扩展返回 `ext:request_cancelled` 或超过 `5 s` 宽限期后将该 Tab 隔离回收，绝不让未收敛的页面污染后续请求。
+
+### 6.4 受管浏览器窗口状态机与无缝后台切换
+
+托管浏览器的窗口可见性由 `internal/platform` 统一维护，**`hidden` 与 `visible` 状态之间的切换必须基于同一浏览器进程的操作系统窗口句柄（显示或移出屏幕/隐藏）完成，严禁重启浏览器进程**，以防止中断在途请求或丢失预热标签页状态。
+
+```text
+stopped ──(启动登录/配置)──► login_visible ──(检测到 access: "ready")──► hidden
+   ▲                                                                      │ ▲
+   │                                                          (前台围观)   │ │ (收起后台)
+   └──────────────(用户关闭窗口 / 进程异常退出)───────────────────────────▼ │
+                                                                       visible
+```
+
+- **`stopped`（未运行）**：托管浏览器尚未启动，或用户在前台模式下主动关闭了浏览器窗口。若捕获到受管浏览器进程退出，Go 后端立即清空活跃 Tab 池、将全部在途请求收敛为 `extension_disconnected` (503)，并将状态置为 `stopped`。
+- **`login_visible`（引导登录态）**：用户首次启动或触发重新登录时，以正常可见窗口启动并打开 `https://gemini.google.com/app`。此阶段 WXT 扩展检测到页面从 `accounts.google.com` 跳回且输入框就绪（`access: "ready"`）时，必须**立即主动推送**一次 `ext:status` 消息（不等待定时轮询）。Go 网关收到 `access: "ready"` 且当前处于 `login_visible` 时，自动调用系统窗口隐藏 API 将浏览器转入 `hidden` 状态。
+- **`hidden`（默认后台运行态）**：浏览器窗口处于隐藏/屏外非焦点状态（保持渲染活跃，不使用 `--headless` 参数），在后台静默接收 API 请求与维持标签页池。
+- **`visible`（前台围观态）**：用户主动切换至前台观看后台执行过程时，将当前受管窗口拉回屏幕中央并置顶，实时展示自动切换档位与发送流式回复的完整过程；用户确认后可随时切换回 `hidden` 继续后台运行。
+
+## 7. OpenAI 兼容 HTTP API 契约
+
+### 7.1 端点列表与支持模型
+
+- **`GET /v1/models`**：支持动态账号能力缓存与静态兜底。若浏览器已完成登录探测且上报了 `availableModels`，则返回当前账号实际可用的模型列表；未启动时返回内置静态桥接模型列表（如 `gemini-4-hydrogen`、`gemini-4-neon`）。
+- **`POST /v1/chat/completions`**：
+  - **支持参数**：`messages`（`system` / `developer` / `user` / `assistant` / `tool`）、`model`、`reasoning_effort`（`none` / `minimal` / `low` / `medium` / `high` / `xhigh`，其中 `none`/`minimal` 映射至最低可用思考档位）、`stream`、`stream_options.include_usage`、`tools`、`tool_choice`、`parallel_tool_calls`、`prompt_cache_key`（及请求头 `X-Bridge-Session-Id`）。
+  - **兼容忽略参数**：`max_tokens`、`max_completion_tokens`、`stop`、`temperature`、`top_p`、`presence_penalty`、`frequency_penalty`、`seed`、`user`（解析通过但不中断请求，避免主流 Agent SDK 因默认携带长度或停止词参数而报错）。
+  - **显式拒绝参数**：`n > 1`、非文本 `response_format`、`logprobs` 或旧版 `functions`（返回 HTTP `400 unsupported_parameter`）。
+
+### 7.2 响应序列化与错误码规范
+
+- **延迟提交响应头**：网关在收到首个可交付的思考增量（`delta.reasoning_content`）或正文增量（`delta.content`）（非流式则为到达完整终态）前不提交 HTTP `200` 响应头，从而确保早期发生的登录失效、限流或参数错误能返回准确的 HTTP 状态码，同时避免高思考档位首包超时。
+- **流式输出（SSE）与 Token 估算**：发送 `Content-Type: text/event-stream; charset=utf-8`，首帧发出 `delta: {"role": "assistant"}`，随后流式输出 `delta.reasoning_content` 或 `delta.content`；若包含工具调用，在完整校验后于尾部一次性发出 `delta.tool_calls`，终止块设置 `finish_reason: "stop"` 或 `"tool_calls"`，按需输出基于字符长度估算的 `usage` 块后以 `data: [DONE]\n\n` 结束。若在 `200` 响应头已发出后发生异常，则发送标准 `{"error": ...}` 数据帧后立即 `[DONE]` 结束流。
+
+| HTTP 状态码 | 错误 `type` | 标准 `code` 与触发场景 |
+| :--- | :--- | :--- |
+| **400** | `invalid_request_error` | `invalid_json`、`invalid_messages`、`unsupported_model`、`unsupported_reasoning_effort`、`unsupported_parameter`、`invalid_tools`、`invalid_attachment` |
+| **401** | `authentication_error` | `invalid_api_key`（本地 Bearer 校验失败，附 `WWW-Authenticate: Bearer`）；`gemini_login_required`（受管浏览器未登录 Google 账号） |
+| **403** | `invalid_request_error` | `gemini_account_restricted`（Google 账号受限）、`gemini_access_denied`、`gemini_temporarily_blocked` |
+| **409** | `invalid_request_error` | `gemini_conversation_busy`（显式单会话锁占用中） |
+| **413** | `invalid_request_error` | `request_too_large`、`attachments_too_large` |
+| **429** | `rate_limit_error` | `bridge_busy`（本地并发/队列已满）；`rate_limit_exceeded`（Gemini 上游触发限流，附有效 `Retry-After`） |
+| **502** | `server_error` | `invalid_tool_call`、`tool_call_required`、`gemini_rpc_error`、`gemini_network_ambiguous` |
+| **503** | `server_error` | `extension_unavailable`、`extension_disconnected`、`gemini_tab_unavailable`、`gemini_ui_unavailable`、`gemini_attachment_upload_failed` |
+| **504** | `server_error` | `bridge_queue_timeout`、`gemini_reply_timeout`、`gemini_reply_unavailable` |
