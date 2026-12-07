@@ -145,9 +145,10 @@ export default defineContentScript({
     }
 
     async function chat(run: Run, request: RunChat) {
-      const deadline = performance.now() + REPLY_TIMEOUT;
+      let deadline = performance.now() + REPLY_TIMEOUT;
       const { signal } = run.controller;
       const { requestId } = request;
+      const attachments = request.attachments ?? [];
       let terminal: Terminal;
       try {
         if (probe) {
@@ -160,7 +161,8 @@ export default defineContentScript({
         await dom.submit(request.prompt, request.model, request.reasoningEffort, signal, () => {
           requireAppPage();
           run.submittedAt = performance.now();
-        });
+          if (attachments.length) deadline = run.submittedAt + REPLY_TIMEOUT;
+        }, attachments);
         await waitForReply(run, deadline);
         signal.throwIfAborted();
         delta(run, run.reply.flush());

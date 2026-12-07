@@ -15,8 +15,8 @@ import (
 
 const (
 	maxQueued     = 6
-	maxChatBytes  = 60 << 20
-	maxReplyBytes = 16 << 20
+	maxChatBytes  = 64 << 20
+	maxReplyBytes = 64 << 20
 )
 
 type Options struct {

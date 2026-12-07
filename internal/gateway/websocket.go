@@ -76,6 +76,15 @@ type extensionHello struct {
 	PairingKey string `json:"pairingKey"`
 }
 
+type chatTask struct {
+	Type            string       `json:"type"`
+	RequestID       string       `json:"requestId"`
+	Model           string       `json:"model"`
+	ReasoningEffort string       `json:"reasoningEffort"`
+	Prompt          string       `json:"prompt"`
+	Attachments     []attachment `json:"attachments,omitempty"`
+}
+
 type extensionMessage struct {
 	Type            string   `json:"type"`
 	Nonce           *uint64  `json:"nonce"`

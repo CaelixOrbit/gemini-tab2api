@@ -17,12 +17,15 @@ export type NetMessage = {
   | { phase: 'end'; reason: EndReason; httpStatus?: number }
 );
 
+export type Attachment = { filename: string; mime_type: string; base64: string };
+
 export type RunChat = {
   type: 'run_chat';
   requestId: string;
   model: string;
   reasoningEffort: string;
   prompt: string;
+  attachments?: Attachment[];
 };
 export type ToTab = RunChat | { type: 'abort_chat'; requestId: string };
 

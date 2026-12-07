@@ -1,6 +1,6 @@
 import type { Browser, PublicPath } from 'wxt/browser';
 import {
-  GEMINI_CONVERSATION, GEMINI_PREFIX, isGeminiApp, TAB_PORT, type FromTab, type StreamError, type TabReady, type ToTab,
+  GEMINI_CONVERSATION, GEMINI_PREFIX, isGeminiApp, TAB_PORT, type Attachment, type FromTab, type StreamError, type TabReady, type ToTab,
 } from '../lib/protocol';
 
 type Bootstrap = {
@@ -16,7 +16,7 @@ type GatewayMessage =
   | { type: 'gw:ping'; nonce: number }
   | { type: 'gw:get_status' }
   | { type: 'gw:abort_request'; requestId: string }
-  | { type: 'gw:chat_request'; requestId: string; model: string; reasoningEffort: string; prompt: string; attachments?: unknown[] };
+  | { type: 'gw:chat_request'; requestId: string; model: string; reasoningEffort: string; prompt: string; attachments?: Attachment[] };
 type Port = Browser.runtime.Port;
 type Access = 'unknown' | 'ready' | 'login_required' | 'restricted';
 type TabDocument = { id: number; port: Port; ready?: TabReady };
@@ -108,16 +108,10 @@ export default defineBackground(() => {
   }
 
   async function dispatch(current: Connection, request: Extract<GatewayMessage, { type: 'gw:chat_request' }>) {
-    const { requestId, model, reasoningEffort, prompt } = request;
+    const { requestId, model, reasoningEffort, prompt, attachments } = request;
     if (active) {
       if (active.requestId !== requestId) transmit(current, {
         type: 'ext:stream_error', requestId, code: 'bridge_busy', message: 'The Gemini tab is busy.', httpStatus: 429,
-      });
-      return;
-    }
-    if (request.attachments?.length) {
-      transmit(current, {
-        type: 'ext:stream_error', requestId, code: 'invalid_attachment', message: 'Only text requests are supported.', httpStatus: 400,
       });
       return;
     }
@@ -128,7 +122,7 @@ export default defineBackground(() => {
       if (active !== chat) return;
       if (access !== 'ready' || !document) return fail(chat, accessError(requestId, access));
       chat.document = document;
-      if (!toTab(document.port, { type: 'run_chat', requestId, model, reasoningEffort, prompt })) {
+      if (!toTab(document.port, { type: 'run_chat', requestId, model, reasoningEffort, prompt, attachments })) {
         return fail(chat, accessError(requestId, 'unknown'));
       }
       void publishStatus();

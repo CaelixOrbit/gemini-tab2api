@@ -32,7 +32,7 @@ type apiError struct {
 var (
 	extensionDisconnected = newAPIError(http.StatusServiceUnavailable, "extension_disconnected", "The Gemini extension disconnected.")
 	bridgeBusy            = newAPIError(http.StatusTooManyRequests, "bridge_busy", "The gateway is busy. Try again later.")
-	invalidMessages       = newAPIError(http.StatusBadRequest, "invalid_messages", "Provide a non-empty messages list with valid roles and text content.")
+	invalidMessages       = newAPIError(http.StatusBadRequest, "invalid_messages", "Provide a non-empty messages list with valid roles and content.")
 )
 
 func newAPIError(status int, code, message string) *apiError {
@@ -159,21 +159,28 @@ func decodeChat(w http.ResponseWriter, r *http.Request) (*chatRequest, *apiError
 	return req, nil
 }
 
-func (req *chatRequest) prompt() (string, *toolProtocol, *apiError) {
+func (req *chatRequest) prompt() (string, *toolProtocol, []attachment, *apiError) {
 	var messages []chatMessage
 	if json.Unmarshal(req.Messages, &messages) != nil || len(messages) == 0 {
-		return "", nil, invalidMessages
+		return "", nil, nil, invalidMessages
 	}
+	lastAssistant := -1
+	for i, msg := range messages {
+		if msg.Role == "assistant" {
+			lastAssistant = i
+		}
+	}
+	var attachments []attachment
 	var prompt strings.Builder
 	prompt.WriteString("<messages>")
 	for i, msg := range messages {
 		switch msg.Role {
 		case "system", "developer", "user", "assistant", "tool":
 		default:
-			return "", nil, invalidMessages
+			return "", nil, nil, invalidMessages
 		}
 		if len(msg.ToolCalls) > 0 && msg.Role != "assistant" {
-			return "", nil, invalidMessages
+			return "", nil, nil, invalidMessages
 		}
 		if i > 0 {
 			prompt.WriteByte('\n')
@@ -181,21 +188,25 @@ func (req *chatRequest) prompt() (string, *toolProtocol, *apiError) {
 		prompt.WriteString(`<message role="` + xmlAttribute(msg.Role) + `"`)
 		if msg.Role == "tool" {
 			if msg.ToolCallID == "" {
-				return "", nil, invalidMessages
+				return "", nil, nil, invalidMessages
 			}
 			prompt.WriteString(` call_id="` + xmlAttribute(msg.ToolCallID) + `"`)
 		}
 		prompt.WriteByte('>')
 		toolOnly := len(msg.ToolCalls) > 0 && (len(msg.Content) == 0 || string(msg.Content) == "null")
 		if !toolOnly {
-			text, fault := msg.text()
+			var latest *[]attachment
+			if i > lastAssistant && msg.Role == "user" {
+				latest = &attachments
+			}
+			text, fault := msg.text(latest)
 			if fault != nil {
-				return "", nil, fault
+				return "", nil, nil, fault
 			}
 			prompt.WriteString(xmlCdata(text))
 		}
 		if len(msg.ToolCalls) > 0 && !writeToolHistory(&prompt, msg.ToolCalls) {
-			return "", nil, invalidMessages
+			return "", nil, nil, invalidMessages
 		}
 		prompt.WriteString("</message>")
 	}
@@ -203,20 +214,20 @@ func (req *chatRequest) prompt() (string, *toolProtocol, *apiError) {
 
 	tools, fault := req.toolProtocol()
 	if fault != nil {
-		return "", nil, fault
+		return "", nil, nil, fault
 	}
 	if tools != nil {
 		definitions, err := json.Marshal(tools.functions)
 		if err != nil {
-			return "", nil, invalidTools
+			return "", nil, nil, invalidTools
 		}
 		prompt.WriteString("\n\n<functions>" + xmlCdata(string(definitions)) + "</functions>\n\n")
 		prompt.WriteString(tools.instructions())
 	}
-	return prompt.String(), tools, nil
+	return prompt.String(), tools, attachments, nil
 }
 
-func (msg chatMessage) text() (string, *apiError) {
+func (msg chatMessage) text(attachments *[]attachment) (string, *apiError) {
 	if len(msg.Content) == 0 {
 		return "", invalidMessages
 	}
@@ -227,24 +238,44 @@ func (msg chatMessage) text() (string, *apiError) {
 			return text, nil
 		}
 	case '[':
-		var parts []struct {
-			Type string  `json:"type"`
-			Text *string `json:"text"`
-		}
+		var parts []contentPart
 		if json.Unmarshal(msg.Content, &parts) != nil {
 			return "", invalidMessages
 		}
 		text := make([]string, 0, len(parts))
-		for _, part := range parts {
-			if part.Type != "text" {
-				return "", newAPIError(http.StatusBadRequest, "invalid_attachment", "Only text content is supported; attachments are not supported.")
+		var placeholders []string
+		names := make(attachmentNames)
+		if attachments != nil {
+			for _, item := range *attachments {
+				names[strings.ToLower(item.Filename)] = 2
 			}
-			if part.Text == nil {
-				return "", invalidMessages
-			}
-			text = append(text, *part.Text)
 		}
-		return strings.Join(text, "\n"), nil
+		for _, part := range parts {
+			switch part.Type {
+			case "text":
+				if part.Text == nil {
+					return "", invalidMessages
+				}
+				text = append(text, *part.Text)
+			case "image_url", "file", "input_file":
+				if attachments != nil && len(*attachments) >= maxAttachments {
+					return "", tooManyAttachments
+				}
+				item, fault := part.attachment(attachments != nil)
+				if fault != nil {
+					return "", fault
+				}
+				item.Filename = names.unique(item.Filename)
+				if attachments == nil {
+					placeholders = append(placeholders, "[attachment: "+item.Filename+"]")
+				} else {
+					*attachments = append(*attachments, item)
+				}
+			default:
+				return "", newAPIError(http.StatusBadRequest, "invalid_attachment", "Only text, image_url, file and input_file content parts are supported.")
+			}
+		}
+		return strings.Join(append(text, placeholders...), "\n"), nil
 	}
 	return "", invalidMessages
 }
@@ -285,7 +316,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		newAPIError(http.StatusBadRequest, "unsupported_reasoning_effort", "The requested reasoning_effort is not supported.").write(w)
 		return
 	}
-	prompt, tools, fault := req.prompt()
+	prompt, tools, attachments, fault := req.prompt()
 	if fault != nil {
 		fault.write(w)
 		return
@@ -313,11 +344,11 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	payload, _ := json.Marshal(map[string]string{
-		"type": "gw:chat_request", "requestId": run.id, "model": model, "reasoningEffort": effort, "prompt": prompt,
+	payload, _ := json.Marshal(chatTask{
+		Type: "gw:chat_request", RequestID: run.id, Model: model, ReasoningEffort: effort, Prompt: prompt, Attachments: attachments,
 	})
 	if len(payload) > maxChatBytes {
-		newAPIError(http.StatusRequestEntityTooLarge, "request_too_large", "The serialized chat request exceeds 60 MiB.").write(w)
+		newAPIError(http.StatusRequestEntityTooLarge, "request_too_large", "The serialized chat request exceeds 64 MiB.").write(w)
 		return
 	}
 	if r.Context().Err() != nil {
