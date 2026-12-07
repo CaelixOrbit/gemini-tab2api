@@ -87,7 +87,7 @@ func run(ctx context.Context, dev bool) error {
 	if err != nil {
 		return err
 	}
-	origin, err := extensionOrigin(assets)
+	extensionID, err := embeddedExtensionID(assets)
 	if err != nil {
 		return fmt.Errorf("read embedded extension identity: %w", err)
 	}
@@ -97,7 +97,7 @@ func run(ctx context.Context, dev bool) error {
 		InstanceID:      instanceID,
 		ProfileID:       profileID,
 		PairingKey:      pairingKey,
-		ExtensionOrigin: origin,
+		ExtensionOrigin: "chrome-extension://" + extensionID,
 		ListenHost:      "127.0.0.1",
 		Port:            cfg.Port,
 		APIKey:          cfg.APIKey,
@@ -127,12 +127,15 @@ func run(ctx context.Context, dev bool) error {
 	if ctx.Err() != nil {
 		return nil
 	}
-	managed, err := platform.LaunchBrowser(browser, e.ProfileDir(kind), e.ExtensionDir, platform.GeminiAppURL)
+	managed, err := platform.LaunchBrowser(ctx, browser, e.ProfileDir(kind), e.ExtensionDir, extensionID, platform.GeminiAppURL)
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	fmt.Printf("Gateway: http://%s\nConfig: %s\nUnpacked extension: %s\n", addr, e.ConfigPath, e.ExtensionDir)
-	fmt.Println("If the extension did not load automatically, open the managed browser's extensions page, enable Developer mode, and use Load unpacked with the path above. Then refresh the Gemini tab and sign in.")
+	fmt.Println("Sign in on the managed Gemini tab and keep it active.")
 
 	select {
 	case <-ctx.Done():
@@ -141,7 +144,7 @@ func run(ctx context.Context, dev bool) error {
 	return managed.Close()
 }
 
-func extensionOrigin(assets fs.FS) (string, error) {
+func embeddedExtensionID(assets fs.FS) (string, error) {
 	data, err := fs.ReadFile(assets, "manifest.json")
 	if err != nil {
 		return "", err
@@ -162,5 +165,5 @@ func extensionOrigin(assets fs.FS) (string, error) {
 		id[2*i] = 'a' + (b >> 4)
 		id[2*i+1] = 'a' + (b & 15)
 	}
-	return "chrome-extension://" + string(id[:]), nil
+	return string(id[:]), nil
 }

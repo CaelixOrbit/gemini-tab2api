@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -76,7 +77,10 @@ type ManagedBrowser struct {
 	closeErr  error
 }
 
-func LaunchBrowser(browser BrowserExecutable, profileDir, extensionDir, startURL string) (*ManagedBrowser, error) {
+func LaunchBrowser(ctx context.Context, browser BrowserExecutable, profileDir, extensionDir, extensionID, startURL string) (*ManagedBrowser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(profileDir, 0700); err != nil {
 		return nil, err
 	}
@@ -91,8 +95,6 @@ func LaunchBrowser(browser BrowserExecutable, profileDir, extensionDir, startURL
 		"--new-window",
 		"--window-position=0,0",
 		"--window-size=1280,860",
-		"--load-extension=" + extensionDir,
-		startURL,
 	}
 	b := &ManagedBrowser{
 		Kind:       browser.Kind,
@@ -100,7 +102,7 @@ func LaunchBrowser(browser BrowserExecutable, profileDir, extensionDir, startURL
 		ProfileDir: profileDir,
 		done:       make(chan struct{}),
 	}
-	if err := b.start(args); err != nil {
+	if err := b.start(ctx, args, extensionDir, extensionID, startURL); err != nil {
 		return nil, fmt.Errorf("start %s: %w", b.Kind, err)
 	}
 	return b, nil

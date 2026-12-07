@@ -47,7 +47,8 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 
 - 用户数据根目录：Windows 取 `%LocalAppData%`，macOS 取 `~/Library/Application Support`，Linux 取 `$XDG_DATA_HOME`（缺省 `~/.local/share`）。
 - 浏览器 Profile 隔离：在各自环境目录下按浏览器类型存放于 `profiles/chrome/` 与 `profiles/edge/`，绝不复用或读取用户日常浏览器的 Profile。
-- 启动顺序约束：先取得 OS 级单实例锁，再加载配置、绑定端口并拉起浏览器。若端口被占用则直接报错退出。
+- 启动顺序约束：先取得 OS 级单实例锁，再加载配置、绑定回环端口、解包内嵌扩展并写入当前环境的 `bridge-bootstrap.json`，最后拉起浏览器。若端口被占用则直接报错退出。
+- Windows MVP 先让受管 Chromium 在隔离 Profile 打开空白页。启动使用 `--remote-debugging-pipe`，只继承两根匿名管道的子端，并保留 `--enable-unsafe-extension-debugging` 以兼容要求该开关的版本。通过 `Extensions.loadUnpacked` 装入已解包扩展并核对扩展 ID，再创建 Gemini 标签供用户手动登录。此后不再发出 DevTools 命令，父端句柄保留至浏览器退出或清理。私有管道与业务 WebSocket 分离，不监听调试 TCP 端口；启动握手失败即报错退出。
 
 ## 2. 安全边界与本地认证协议
 
