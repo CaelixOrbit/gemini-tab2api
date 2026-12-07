@@ -375,12 +375,22 @@ async function uploadAttachments(editor: HTMLElement, attachments: readonly Atta
 
   signal.throwIfAborted();
   const transfer = attachmentTransfer(attachments);
-  editor.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: transfer }));
-  const pasted = await waitFor(responded, 1_500, signal, unconfirmed).catch((error: unknown) => {
+  let pasteDispatched = false;
+  try {
+    editor.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: transfer }));
+    pasteDispatched = true;
+  } catch (error) {
+    if (error instanceof GeminiError) throw error;
+  }
+  const pasted = pasteDispatched && await waitFor(responded, 1_500, signal, unconfirmed).catch((error: unknown) => {
     if (error !== unconfirmed) throw error;
     return false;
   });
-  if (!pasted && !responded()) await uploadViaInput(editor, transfer.files, signal, responded);
+  if (!pasted) {
+    signal.throwIfAborted();
+    if (hasLoginPrompt()) throw loginError();
+    if (!responded()) await uploadViaInput(editor, transfer.files, signal, responded);
+  }
 
   await waitFor(() => {
     const { previews, uploading } = state();

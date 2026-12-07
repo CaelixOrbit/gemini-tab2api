@@ -95,7 +95,7 @@ func (s *Server) relayChat(ctx context.Context, ext *extension, run *chatRun, re
 func (r *chatReply) add(delta string) (*apiError, bool) {
 	r.replyBytes += len(delta)
 	if r.replyBytes > maxReplyBytes {
-		return newAPIError(http.StatusBadGateway, "gemini_rpc_error", "The Gemini reply exceeds 16 MiB."), false
+		return newAPIError(http.StatusBadGateway, "gemini_rpc_error", "The Gemini reply exceeds 64 MiB."), false
 	}
 	var fault *apiError
 	if r.parser != nil {

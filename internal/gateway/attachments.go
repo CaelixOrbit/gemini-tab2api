@@ -51,12 +51,16 @@ type contentPart struct {
 	fileContent
 }
 
+func present(raw json.RawMessage) bool {
+	return len(raw) > 0 && string(raw) != "null"
+}
+
 func (part contentPart) attachment(upload bool) (attachment, *apiError) {
 	file := part.fileContent
 	if part.File != nil {
 		file = *part.File
 	}
-	if part.FileID != nil || file.FileID != nil || part.ImageURL.FileID != nil {
+	if present(part.FileID) || present(file.FileID) || present(part.ImageURL.FileID) {
 		return attachment{}, unsupportedAttachmentID
 	}
 	if part.URL != "" || part.FileURL != "" || file.URL != "" || file.FileURL != "" {
