@@ -96,8 +96,8 @@ export default defineContentScript({
       const capture = track('xhr');
       let offset = 0;
       const read = () => {
-        if (!isSuccess(this.status) || (this.responseType !== '' && this.responseType !== 'text') ||
-            !this.responseURL || !processSessionUrl(this.responseURL)) return;
+        if (!isSuccess(this.status) || (this.responseType !== '' && this.responseType !== 'text')) return;
+        if (this.responseURL && !processSessionUrl(this.responseURL)) return;
         const text = this.responseText;
         capture.push(text.slice(offset));
         offset = text.length;
