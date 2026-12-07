@@ -134,22 +134,22 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 
 ### 4.3 客户端工具调用（`tool_calls`）编解码协议
 
-网页版 Gemini 不直接接收 OpenAI `tools` 参数，网关通过结构化 XML/CDATA 提示词注入工具定义，并在流式输出中拦截解析模型生成的调用块（工具执行完全由客户端负责，网关与扩展绝不在本地执行任何工具）：
+网页版 Gemini 不直接接收 OpenAI `tools` 参数。网关将对话和工具定义写入提示词，从模型的可见正文中解析工具调用；工具完全由客户端执行，网关和扩展不执行工具。
 
-1. **下发格式**：将本轮允许的 `function` 列表序列化为 JSON 放入 `<functions><![CDATA[...]]></functions>`，历史对话放入 `<conversation>`（包含 `<previous_tool_call>` 与 `<tool_result>`），要求模型在需要调用工具时，于可见正文中独占行输出带有本轮 `requestId` 隔离标签的调用块：
+1. **对话输入**：每轮请求（包括只有一条 `user` 消息的请求）都使用 `<messages>`，按原顺序放入 `system`、`developer`、`user`、`assistant`、`tool` 角色的 `<message role="…">`。正文置于 CDATA，文本 part 以换行拼接。`assistant` 的历史调用使用下方的 `<gt2a_tool_calls>` 格式，放在同一条消息的正文之后，不写调用 ID；有调用且 `content` 为 `null` 或省略时，仅写调用块。历史参数按名称排序，JSON 字符串写成 `type="string"`，其他 JSON 值写成 `type="json"`。工具结果使用 `<message role="tool" call_id="…">`，其中 `call_id` 来自客户端的 `tool_call_id`。属性中的 `& < > " '` 使用 XML 实体；CDATA 中的字面 `]]>` 写作 `]]]]><![CDATA[>`。
+2. **工具清单与调用约束**：只接受名称合法且不重复的 `function` 工具。启用工具时，在 `</messages>` 后以 `<functions><![CDATA[...]]></functions>` 附上 JSON 数组，每项包含 `name`、`description`、`parameters`（缺省 `{}`），最后追加不包裹在 XML 里的调用规范。`tools: null` 视为未提供工具。未提供 `tool_choice` 或其值为 `null` 时，有工具默认为 `auto`，无工具默认为 `none`。`auto` 允许零个或多个调用，`required` 要求至少一次调用且必须提供工具；`parallel_tool_calls` 默认为 `true`，为 `false` 时一轮最多一个 `<call>`。指定函数时，只下发该函数并要求恰好调用一次。无工具或 `tool_choice: "none"` 时，提示词仅含 `<messages>`，也不解析回复中的工具块。不合法的工具清单或选择分别返回 HTTP `400 invalid_tools` 或 `400 invalid_tool_choice`。
+3. **输出格式**：只在可见正文中输出一个调用块，不得在思考内容中输出，也不添加调用 ID 或 Markdown 围栏。不调用工具时直接正常回复。`type="string"` 的 CDATA 保留真实换行、引号和反斜杠，不做 JSON 转义；`type="json"` 的 CDATA 必须是合法 JSON 值。函数和参数应来自 `<functions>`。
    ```text
-   <bridge_tool_calls_2028d560-02a5-4f8c-8d51-934a3cbca012>
+   <gt2a_tool_calls>
    <call name="summarize">
    <arg name="topic" type="string"><![CDATA[line one
    line two]]></arg>
    <arg name="options" type="json"><![CDATA[{"short":true}]]></arg>
    </call>
-   </bridge_tool_calls_2028d560-02a5-4f8c-8d51-934a3cbca012>
+   </gt2a_tool_calls>
    ```
-2. **流式状态机解析**：
-   - `ToolCallParser` 仅监控正文通道（思考通道不解析工具标签）。
-   - 检测到 `<bridge_tool_calls_<requestId>>` 开标签后进入缓冲态（单块上限 `1 MiB`），直至匹配到对应的闭标签后执行严格解析：校验函数名在白名单内、调用数量符合 `tool_choice` 与 `parallel_tool_calls` 约束、`type="json"` 参数为合法 JSON 值。
-   - 解析通过后，为每条调用生成 `call_<32位随机hex>`，序列化为标准 OpenAI `tool_calls` 增量下发，并将终止原因设为 `finish_reason: "tool_calls"`。
+4. **流式状态机**：仅解析 `channel: "text"`。普通正文立即下发，可能是工具标签前缀的尾部暂扣，不匹配则放行。遇到完整开标签后缓冲工具块，至匹配的闭标签为止；块内外可容忍常见 Markdown 围栏，不作为正文下发。参数以完整的 `]]></arg>` 为结束边界，而非只查找 `]]>`，并将分段转义还原成 `]]>`。校验标签闭合、块非空且唯一、函数在允许列表内、同一调用的参数名不重复、参数类型及 JSON 合法、调用数量符合约束。必须调用但未返回块时报 HTTP `502 tool_call_required`；孤立闭标签、第二个块或其他格式错误报 `502 invalid_tool_call`。若 SSE 已开始，则发送错误帧和 `[DONE]`。
+5. **OpenAI 响应**：校验通过后为每个调用生成 `call_<32位hex>`，将参数序列化为 `function.arguments` JSON 字符串，保留块外正文。流式先发 `assistant` 角色，再发正文及带索引的 `delta.tool_calls`，最后以空 `delta` 和 `finish_reason: "tool_calls"` 结束；按需发送 `usage`，之后发 `[DONE]`。非流式将调用写入 `message.tool_calls`；只有调用没有正文时 `content` 为 `null`。无工具调用时仍以 `finish_reason: "stop"` 结束。
 
 ## 5. 多轮会话路由与存储设计
 

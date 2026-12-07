@@ -20,15 +20,27 @@ type chatResponse struct {
 }
 
 type chatChoice struct {
-	Index        int               `json:"index"`
-	Message      map[string]string `json:"message,omitempty"`
-	Delta        *chatDelta        `json:"delta,omitempty"`
-	FinishReason *string           `json:"finish_reason"`
+	Index        int         `json:"index"`
+	Message      *chatOutput `json:"message,omitempty"`
+	Delta        *chatDelta  `json:"delta,omitempty"`
+	FinishReason *string     `json:"finish_reason"`
+}
+
+type chatOutput struct {
+	Role      string     `json:"role"`
+	Content   *string    `json:"content"`
+	ToolCalls []toolCall `json:"tool_calls,omitempty"`
 }
 
 type chatDelta struct {
-	Role    string `json:"role,omitempty"`
-	Content string `json:"content,omitempty"`
+	Role      string          `json:"role,omitempty"`
+	Content   string          `json:"content,omitempty"`
+	ToolCalls []toolCallDelta `json:"tool_calls,omitempty"`
+}
+
+type toolCallDelta struct {
+	Index int `json:"index"`
+	toolCall
 }
 
 type tokenUsage struct {
@@ -47,6 +59,7 @@ type chatReply struct {
 	replyChars   int
 	replyBytes   int
 	text         strings.Builder
+	parser       *toolCallParser
 }
 
 func (s *Server) relayChat(ctx context.Context, ext *extension, run *chatRun, reply *chatReply) (*apiError, bool) {
@@ -84,15 +97,23 @@ func (r *chatReply) add(delta string) (*apiError, bool) {
 	if r.replyBytes > maxReplyBytes {
 		return newAPIError(http.StatusBadGateway, "gemini_rpc_error", "The Gemini reply exceeds 16 MiB."), false
 	}
-	r.replyChars += utf8.RuneCountInString(delta)
+	var fault *apiError
+	if r.parser != nil {
+		delta, fault = r.parser.push(delta)
+	}
+	return fault, r.writeContent(delta) && fault == nil
+}
+
+func (r *chatReply) writeContent(text string) bool {
+	if text == "" {
+		return true
+	}
+	r.replyChars += utf8.RuneCountInString(text)
 	if !r.stream {
-		r.text.WriteString(delta)
-		return nil, true
+		r.text.WriteString(text)
+		return true
 	}
-	if r.beginStream() != nil {
-		return nil, false
-	}
-	return nil, r.writeChunk(chatChoice{Delta: &chatDelta{Content: delta}}) == nil
+	return r.beginStream() == nil && r.writeChunk(chatChoice{Delta: &chatDelta{Content: text}}) == nil
 }
 
 func (r *chatReply) complete(run *chatRun) *apiError {
@@ -107,36 +128,64 @@ func (r *chatReply) complete(run *chatRun) *apiError {
 	case "ext:request_cancelled":
 		return newAPIError(http.StatusServiceUnavailable, "gemini_tab_unavailable", "The extension cancelled the request.")
 	}
-	r.finish()
-	return nil
+	return r.finish()
 }
 
-func (r *chatReply) finish() {
+func (r *chatReply) finish() *apiError {
+	var calls []toolCall
+	if r.parser != nil {
+		text, fault := r.parser.finish()
+		if fault != nil {
+			return fault
+		}
+		if !r.writeContent(text) {
+			return nil
+		}
+		calls = r.parser.calls
+	}
 	completionTokens := estimateTokens(r.replyChars)
 	usage := &tokenUsage{
 		PromptTokens: r.promptTokens, CompletionTokens: completionTokens, TotalTokens: r.promptTokens + completionTokens,
 	}
-	stop := "stop"
+	reason := "stop"
+	if len(calls) > 0 {
+		reason = "tool_calls"
+	}
 	if !r.stream {
+		message := &chatOutput{Role: "assistant", ToolCalls: calls}
+		if text := r.text.String(); text != "" || len(calls) == 0 {
+			message.Content = &text
+		}
 		r.response.Object = "chat.completion"
-		r.response.Choices = []chatChoice{{
-			Message: map[string]string{"role": "assistant", "content": r.text.String()}, FinishReason: &stop,
-		}}
+		r.response.Choices = []chatChoice{{Message: message, FinishReason: &reason}}
 		r.response.Usage = usage
 		writeJSON(r.w, http.StatusOK, r.response)
-		return
+		return nil
 	}
-	if r.beginStream() != nil || r.writeChunk(chatChoice{Delta: &chatDelta{}, FinishReason: &stop}) != nil {
-		return
+	if r.beginStream() != nil {
+		return nil
+	}
+	if len(calls) > 0 {
+		deltas := make([]toolCallDelta, len(calls))
+		for i, call := range calls {
+			deltas[i] = toolCallDelta{Index: i, toolCall: call}
+		}
+		if r.writeChunk(chatChoice{Delta: &chatDelta{ToolCalls: deltas}}) != nil {
+			return nil
+		}
+	}
+	if r.writeChunk(chatChoice{Delta: &chatDelta{}, FinishReason: &reason}) != nil {
+		return nil
 	}
 	if r.includeUsage {
 		res := r.response
 		res.Choices, res.Usage = []chatChoice{}, usage
 		if writeSSE(r.w, res) != nil {
-			return
+			return nil
 		}
 	}
 	_ = writeSSEData(r.w, "[DONE]")
+	return nil
 }
 
 func (r *chatReply) fail(fault *apiError) {

@@ -116,20 +116,27 @@ func (s *Server) supportsModel(model string) bool {
 }
 
 type chatRequest struct {
-	Model           string          `json:"model"`
-	ReasoningEffort string          `json:"reasoning_effort"`
-	N               int             `json:"n"`
-	ResponseFormat  json.RawMessage `json:"response_format"`
-	Logprobs        json.RawMessage `json:"logprobs"`
-	Functions       json.RawMessage `json:"functions"`
-	Stream          bool            `json:"stream"`
-	StreamOptions   struct {
+	Model             string          `json:"model"`
+	ReasoningEffort   string          `json:"reasoning_effort"`
+	N                 int             `json:"n"`
+	ResponseFormat    json.RawMessage `json:"response_format"`
+	Logprobs          json.RawMessage `json:"logprobs"`
+	Functions         json.RawMessage `json:"functions"`
+	Tools             json.RawMessage `json:"tools"`
+	ToolChoice        json.RawMessage `json:"tool_choice"`
+	ParallelToolCalls *bool           `json:"parallel_tool_calls"`
+	Stream            bool            `json:"stream"`
+	StreamOptions     struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options"`
-	Messages []struct {
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
-	} `json:"messages"`
+	Messages json.RawMessage `json:"messages"`
+}
+
+type chatMessage struct {
+	Role       string          `json:"role"`
+	Content    json.RawMessage `json:"content"`
+	ToolCalls  []toolCall      `json:"tool_calls"`
+	ToolCallID string          `json:"tool_call_id"`
 }
 
 func decodeChat(w http.ResponseWriter, r *http.Request) (*chatRequest, *apiError) {
@@ -152,58 +159,94 @@ func decodeChat(w http.ResponseWriter, r *http.Request) (*chatRequest, *apiError
 	return req, nil
 }
 
-func (req *chatRequest) prompt() (string, *apiError) {
-	if len(req.Messages) == 0 {
-		return "", invalidMessages
+func (req *chatRequest) prompt() (string, *toolProtocol, *apiError) {
+	var messages []chatMessage
+	if json.Unmarshal(req.Messages, &messages) != nil || len(messages) == 0 {
+		return "", nil, invalidMessages
 	}
 	var prompt strings.Builder
-	for i, msg := range req.Messages {
+	prompt.WriteString("<messages>")
+	for i, msg := range messages {
 		switch msg.Role {
 		case "system", "developer", "user", "assistant", "tool":
 		default:
-			return "", invalidMessages
+			return "", nil, invalidMessages
+		}
+		if len(msg.ToolCalls) > 0 && msg.Role != "assistant" {
+			return "", nil, invalidMessages
 		}
 		if i > 0 {
-			prompt.WriteString("\n\n")
+			prompt.WriteByte('\n')
 		}
-		if len(req.Messages) != 1 || msg.Role != "user" {
-			prompt.WriteString("[" + msg.Role + "]\n")
+		prompt.WriteString(`<message role="` + xmlAttribute(msg.Role) + `"`)
+		if msg.Role == "tool" {
+			if msg.ToolCallID == "" {
+				return "", nil, invalidMessages
+			}
+			prompt.WriteString(` call_id="` + xmlAttribute(msg.ToolCallID) + `"`)
 		}
-		if len(msg.Content) == 0 {
-			return "", invalidMessages
+		prompt.WriteByte('>')
+		toolOnly := len(msg.ToolCalls) > 0 && (len(msg.Content) == 0 || string(msg.Content) == "null")
+		if !toolOnly {
+			text, fault := msg.text()
+			if fault != nil {
+				return "", nil, fault
+			}
+			prompt.WriteString(xmlCdata(text))
 		}
-		switch msg.Content[0] {
-		case '"':
-			var text string
-			if json.Unmarshal(msg.Content, &text) != nil {
-				return "", invalidMessages
-			}
-			if len(req.Messages) == 1 && msg.Role == "user" {
-				return text, nil
-			}
-			prompt.WriteString(text)
-		case '[':
-			var parts []struct {
-				Type string  `json:"type"`
-				Text *string `json:"text"`
-			}
-			if json.Unmarshal(msg.Content, &parts) != nil {
-				return "", invalidMessages
-			}
-			for _, part := range parts {
-				if part.Type != "text" {
-					return "", newAPIError(http.StatusBadRequest, "invalid_attachment", "Only text content is supported; attachments are not supported.")
-				}
-				if part.Text == nil {
-					return "", invalidMessages
-				}
-				prompt.WriteString(*part.Text)
-			}
-		default:
-			return "", invalidMessages
+		if len(msg.ToolCalls) > 0 && !writeToolHistory(&prompt, msg.ToolCalls) {
+			return "", nil, invalidMessages
 		}
+		prompt.WriteString("</message>")
 	}
-	return prompt.String(), nil
+	prompt.WriteString("</messages>")
+
+	tools, fault := req.toolProtocol()
+	if fault != nil {
+		return "", nil, fault
+	}
+	if tools != nil {
+		definitions, err := json.Marshal(tools.functions)
+		if err != nil {
+			return "", nil, invalidTools
+		}
+		prompt.WriteString("\n\n<functions>" + xmlCdata(string(definitions)) + "</functions>\n\n")
+		prompt.WriteString(tools.instructions())
+	}
+	return prompt.String(), tools, nil
+}
+
+func (msg chatMessage) text() (string, *apiError) {
+	if len(msg.Content) == 0 {
+		return "", invalidMessages
+	}
+	switch msg.Content[0] {
+	case '"':
+		var text string
+		if json.Unmarshal(msg.Content, &text) == nil {
+			return text, nil
+		}
+	case '[':
+		var parts []struct {
+			Type string  `json:"type"`
+			Text *string `json:"text"`
+		}
+		if json.Unmarshal(msg.Content, &parts) != nil {
+			return "", invalidMessages
+		}
+		text := make([]string, 0, len(parts))
+		for _, part := range parts {
+			if part.Type != "text" {
+				return "", newAPIError(http.StatusBadRequest, "invalid_attachment", "Only text content is supported; attachments are not supported.")
+			}
+			if part.Text == nil {
+				return "", invalidMessages
+			}
+			text = append(text, *part.Text)
+		}
+		return strings.Join(text, "\n"), nil
+	}
+	return "", invalidMessages
 }
 
 func accessError(access string) *apiError {
@@ -242,7 +285,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		newAPIError(http.StatusBadRequest, "unsupported_reasoning_effort", "The requested reasoning_effort is not supported.").write(w)
 		return
 	}
-	prompt, fault := req.prompt()
+	prompt, tools, fault := req.prompt()
 	if fault != nil {
 		fault.write(w)
 		return
@@ -293,6 +336,9 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		w: w, stream: req.Stream, includeUsage: req.StreamOptions.IncludeUsage,
 		promptTokens: estimateTokens(utf8.RuneCountInString(prompt)),
 		response:     chatResponse{ID: "chatcmpl-" + run.id, Created: time.Now().Unix(), Model: model},
+	}
+	if tools != nil {
+		reply.parser = &toolCallParser{protocol: tools}
 	}
 	fault, abort = s.relayChat(r.Context(), ext, run, reply)
 	if abort {
