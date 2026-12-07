@@ -27,3 +27,8 @@ extension/.wxt/
 Thumbs.db
 .vscode/
 .idea/
+
+# 根目录误编译产物与兜底 Profile
+*.exe
+*.out
+profiles/
