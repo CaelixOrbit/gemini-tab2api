@@ -3,10 +3,11 @@ import * as dom from '../lib/gemini-dom';
 import { isReplyText } from '../lib/process-session';
 import { ReplyBuffer } from '../lib/reply-buffer';
 import {
-  isSuccess, NET_SOURCE, TAB_PORT, type FromTab, type NetMessage, type RunChat, type Terminal, type ToTab, type Transport,
+  isGeminiApp, isSuccess, NET_SOURCE, TAB_PORT, type FromTab, type NetMessage, type RunChat, type Terminal, type ToTab, type Transport,
 } from '../lib/protocol';
 
 type Port = Browser.runtime.Port;
+type Capture = { transport: Transport; ended?: boolean };
 type Run = {
   requestId: string;
   port: Port;
@@ -15,11 +16,33 @@ type Run = {
   submittedAt?: number;
   snapshotAt?: number;
   loadedAt?: number;
-  capture?: { id: number; transport: Transport; hasText: boolean; ended: boolean };
+  lastNetworkId: number;
+  candidates: Map<number, Capture>;
+  capture?: Capture;
+  failure?: { error: dom.GeminiError; at: number };
 };
 
 const REPLY_TIMEOUT = 300_000;
 const IDLE_STABILITY = 120;
+const UNCONFIRMED_FAILURE_GRACE = 1_000;
+
+function transportError({ reason, httpStatus }: Extract<NetMessage, { phase: 'end' }>): dom.GeminiError | undefined {
+  if (reason === 'load') {
+    if (httpStatus === undefined || isSuccess(httpStatus)) return;
+    if (httpStatus === 401) return dom.loginError();
+    if (httpStatus === 403) return new dom.GeminiError('gemini_access_denied', 'Gemini denied the request.', 403);
+    if (httpStatus === 429) return new dom.GeminiError('rate_limit_exceeded', 'Gemini is rate limiting requests.', 429);
+    return new dom.GeminiError('gemini_rpc_error', 'Gemini returned an unsuccessful response.', 502);
+  }
+  if (reason === 'timeout') return new dom.GeminiError('gemini_reply_timeout', 'The Gemini network response timed out.', 504);
+  return new dom.GeminiError('gemini_rpc_error', 'The Gemini reply transport was interrupted.', 502);
+}
+
+function requireAppPage() {
+  if (!isGeminiApp(location.href)) {
+    throw new dom.GeminiError('gemini_tab_unavailable', 'The active tab is not a Gemini app page.', 503);
+  }
+}
 
 async function waitForReply(run: Run, deadline: number): Promise<void> {
   const signal = run.controller.signal;
@@ -29,7 +52,11 @@ async function waitForReply(run: Run, deadline: number): Promise<void> {
     signal.throwIfAborted();
     if (dom.hasLoginPrompt()) throw dom.loginError();
     const now = performance.now();
-    if (dom.isGenerating()) {
+    const generating = dom.isGenerating();
+    if (run.failure && (run.capture || (!generating && now - run.failure.at >= UNCONFIRMED_FAILURE_GRACE))) {
+      throw run.failure.error;
+    }
+    if (generating) {
       sawStop = true;
       idleSince = undefined;
     } else if (dom.isLoggedIn()) {
@@ -93,7 +120,7 @@ export default defineContentScript({
         send(message);
         lastReport = report;
       }
-      if (port && loggedIn && !active && !probe && !probed && dom.canProbeModels()) {
+      if (port && loggedIn && isGeminiApp(location.href) && document.hasFocus() && !active && !probe && !probed && dom.canProbeModels()) {
         probed = true;
         const controller = new AbortController();
         const done = dom.availableModels(controller.signal).then((models) => {
@@ -130,7 +157,9 @@ export default defineContentScript({
           probed = availableModels !== undefined;
         }
         signal.throwIfAborted();
+        requireAppPage();
         await dom.submit(request.prompt, request.model, request.reasoningEffort, signal, () => {
+          requireAppPage();
           run.submittedAt = performance.now();
         });
         await waitForReply(run, deadline);
@@ -160,24 +189,27 @@ export default defineContentScript({
           run.controller.signal.aborted || run.submittedAt === undefined ||
           !Number.isSafeInteger(data.id) || data.id <= 0 || (data.transport !== 'fetch' && data.transport !== 'xhr')) return;
       if (data.phase === 'request') {
-        if (Number.isFinite(data.startedAt) && data.startedAt >= run.submittedAt && data.id > (run.capture?.id ?? 0)) {
-          run.capture = { id: data.id, transport: data.transport, hasText: false, ended: false };
+        if (!run.capture && Number.isFinite(data.startedAt) && data.startedAt >= run.submittedAt && data.id > run.lastNetworkId) {
+          run.lastNetworkId = data.id;
+          run.candidates.set(data.id, { transport: data.transport });
+          run.failure = undefined;
         }
         return;
       }
-      const capture = run.capture;
-      if (!capture || capture.id !== data.id || capture.transport !== data.transport || capture.ended) return;
+      const capture = run.candidates.get(data.id);
+      if (!capture || capture.transport !== data.transport || capture.ended || (run.capture && run.capture !== capture)) return;
       if (data.phase === 'snapshot' && typeof data.text === 'string' && isReplyText(data.text)) {
+        run.capture = capture;
+        run.failure = undefined;
         const previous = run.reply.text;
         delta(run, run.reply.push(data.text));
-        if (run.reply.text !== previous) {
-          run.snapshotAt = performance.now();
-          run.loadedAt = undefined;
-        }
-        if (run.reply.text === data.text) capture.hasText = true;
+        if (run.reply.text !== previous) run.snapshotAt = performance.now();
       } else if (data.phase === 'end') {
         capture.ended = true;
-        if (capture.hasText && data.reason === 'load' && (data.httpStatus === undefined || isSuccess(data.httpStatus))) {
+        const error = transportError(data);
+        if (error && (run.capture || run.candidates.size === 1)) {
+          run.failure = { error, at: performance.now() };
+        } else if (!error && run.capture) {
           run.loadedAt = performance.now();
         }
       }
@@ -219,7 +251,10 @@ export default defineContentScript({
             } }, connection);
             return;
           }
-          active = { requestId: message.requestId, port: connection, controller: new AbortController(), reply: new ReplyBuffer() };
+          active = {
+            requestId: message.requestId, port: connection, controller: new AbortController(),
+            reply: new ReplyBuffer(), lastNetworkId: 0, candidates: new Map(),
+          };
           void chat(active, message);
         }
       });
@@ -239,6 +274,7 @@ export default defineContentScript({
     });
     document.addEventListener('DOMContentLoaded', reportReady, { once: true });
     window.addEventListener('popstate', reportReady);
+    window.addEventListener('focus', reportReady);
     connect();
   },
 });

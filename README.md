@@ -1,59 +1,35 @@
-# Welcome to Your New Wails3 Project!
+# Gemini Tab2API
 
-Congratulations on generating your Wails3 application! This README will guide you through the next steps to get your project up and running.
+MVP 使用受管 Chromium 标签页，把 Gemini 的文本回复转成仅在本机监听的 OpenAI 兼容 API。它不读取 Google 登录凭据，也不复用日常浏览器的资料目录。
 
-## Getting Started
+## 构建和启动
 
-1. Navigate to your project directory in the terminal.
+在仓库根目录执行：
 
-2. To run your application in development mode, use the following command:
+```powershell
+npm ci --prefix extension
+npm run build --prefix extension
+go build ./...
+go run . --dev
+```
 
-   ```
-   wails3 dev
-   ```
+Go 构建前必须先生成扩展产物。Windows 上若 `go build ./...` 因保留的 `build/ios` 脚手架报缺少 `main`，用 `go build -o bin/gemini-tab2api.exe .` 构建 MVP 本体即可，`go run . --dev` 不受影响。
 
-   This will start your application and enable hot-reloading for both frontend and backend changes.
+`--dev` 使用独立配置及受管浏览器资料，默认监听 `127.0.0.1:28765`；不加 `--dev` 默认监听 `127.0.0.1:18765`。启动时会显示实际地址、配置路径和运行时解包目录。浏览器默认优先 Chrome，未找到才用 Edge；可在 `config.json` 用 `browser` 或 `browser_path` 显式指定。
 
-3. To build your application for production, use:
+Chrome 正式版自 137 起不再支持通过 `--load-extension` 自动载入；其它版本或品牌也可能不支持。若未自动载入，请在**受管浏览器**的扩展管理页（Chrome 为 `chrome://extensions/`）开启开发者模式，用官方的「加载已解压的扩展程序」选择程序打印的运行时解包目录。不要选择 `extension/.output/chrome-mv3`，它不含本次启动生成的 `bridge-bootstrap.json`。终端出现 `Gemini extension paired.` 后，回到受管窗口的 Gemini 标签，刷新并登录，再保持该标签为活动标签。关闭受管浏览器或按 Ctrl+C 可退出。
 
-   ```
-   wails3 build
-   ```
+## 请求示例（Windows PowerShell）
 
-   This will create a production-ready executable in the `build` directory.
+在另一终端运行。以下使用 Windows `--dev` 默认配置路径；若入口显示不同路径，以入口为准。不需要打印或复制密钥。
 
-## Exploring Wails3 Features
+```powershell
+$config = Get-Content -Raw "$env:LOCALAPPDATA\GeminiTab2API\dev\config.json" | ConvertFrom-Json
+$base = "http://127.0.0.1:$($config.port)"
+$auth = "Authorization: Bearer $($config.api_key)"
 
-Now that you have your project set up, it's time to explore the features that Wails3 offers:
+curl.exe -H $auth "$base/v1/models"
 
-1. **Check out the examples**: The best way to learn is by example. Visit the `examples` directory in the `v3/examples` directory to see various sample applications.
-
-2. **Run an example**: To run any of the examples, navigate to the example's directory and use:
-
-   ```
-   go run .
-   ```
-
-   Note: Some examples may be under development during the alpha phase.
-
-3. **Explore the documentation**: Visit the [Wails3 documentation](https://v3.wails.io/) for in-depth guides and API references.
-
-4. **Join the community**: Have questions or want to share your progress? Join the [Wails Discord](https://discord.gg/JDdSxwjhGf) or visit the [Wails discussions on GitHub](https://github.com/wailsapp/wails/discussions).
-
-## Project Structure
-
-Take a moment to familiarize yourself with your project structure:
-
-- `frontend/`: Contains your frontend code (HTML, CSS, JavaScript/TypeScript)
-- `main.go`: The entry point of your Go backend
-- `app.go`: Define your application structure and methods here
-- `wails.json`: Configuration file for your Wails project
-
-## Next Steps
-
-1. Modify the frontend in the `frontend/` directory to create your desired UI.
-2. Add backend functionality in `main.go`.
-3. Use `wails3 dev` to see your changes in real-time.
-4. When ready, build your application with `wails3 build`.
-
-Happy coding with Wails3! If you encounter any issues or have questions, don't hesitate to consult the documentation or reach out to the Wails community.
+'{"model":"gemini-4-neon","messages":[{"role":"user","content":"Say hello."}],"stream":true}' |
+  curl.exe -N -H $auth -H 'Content-Type: application/json' --data-binary '@-' "$base/v1/chat/completions"
+```

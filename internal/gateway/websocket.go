@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
 	"time"
 
 	"github.com/coder/websocket"
@@ -27,12 +26,12 @@ type extension struct {
 	cancel context.CancelFunc
 	ready  chan struct{}
 
-	access   string
-	models   []string
-	nonce    uint64
-	lastSeen time.Time
-	queue    []chan struct{}
-	run      *chatRun
+	access       string
+	models       []string
+	pendingNonce uint64
+	lastPong     time.Time
+	queue        []chan struct{}
+	run          *chatRun
 }
 
 type chatRun struct {
@@ -93,11 +92,11 @@ type extensionMessage struct {
 
 func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 	origins := r.Header.Values("Origin")
-	if len(origins) != 1 || !extensionOrigin(origins[0]) {
+	if s.opts.ExtensionOrigin == "" || len(origins) != 1 || origins[0] != s.opts.ExtensionOrigin {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 		return
 	}
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: []string{"chrome-extension://*"}})
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: []string{s.opts.ExtensionOrigin}})
 	if err != nil {
 		return
 	}
@@ -119,7 +118,7 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ext := &extension{conn: conn, ctx: ctx, cancel: stop, ready: make(chan struct{}), access: "unknown", lastSeen: time.Now()}
+	ext := &extension{conn: conn, ctx: ctx, cancel: stop, ready: make(chan struct{}), access: "unknown", lastPong: time.Now()}
 	s.mu.Lock()
 	if helloCtx.Err() != nil {
 		s.mu.Unlock()
@@ -138,7 +137,11 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 			"queueTimeoutMs": s.opts.QueueTimeout.Milliseconds(), "runTimeoutMs": s.opts.RunTimeout.Milliseconds(),
 		},
 	}
-	if ext.write(helloCtx, ack) != nil || ext.write(helloCtx, map[string]string{"type": "gw:get_status"}) != nil {
+	if ext.write(helloCtx, ack) != nil {
+		return
+	}
+	s.paired.Do(func() { s.opts.Logger.Print("Gemini extension paired.") })
+	if ext.write(helloCtx, map[string]string{"type": "gw:get_status"}) != nil {
 		return
 	}
 	cancel()
@@ -165,11 +168,6 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func extensionOrigin(origin string) bool {
-	u, err := url.Parse(origin)
-	return err == nil && u.Scheme == "chrome-extension" && u.Host != "" && origin == "chrome-extension://"+u.Host
-}
-
 func (e *extension) write(ctx context.Context, msg any) error {
 	data, err := json.Marshal(msg)
 	if err != nil {
@@ -186,8 +184,9 @@ func (s *Server) dispatch(ext *extension, msg extensionMessage) *chatRun {
 	}
 	switch msg.Type {
 	case "ext:pong":
-		if msg.Nonce != nil && (*msg.Nonce == 0 || *msg.Nonce != ext.nonce) {
-			return nil
+		if ext.pendingNonce != 0 && msg.Nonce != nil && *msg.Nonce == ext.pendingNonce {
+			ext.pendingNonce = 0
+			ext.lastPong = time.Now()
 		}
 	case "ext:status":
 		switch msg.Access {
@@ -205,7 +204,6 @@ func (s *Server) dispatch(ext *extension, msg extensionMessage) *chatRun {
 			if msg.Channel != "text" && msg.Channel != "thinking" {
 				return nil
 			}
-			ext.lastSeen = time.Now()
 			if msg.Channel == "text" && msg.Delta != "" {
 				return run
 			}
@@ -216,7 +214,6 @@ func (s *Server) dispatch(ext *extension, msg extensionMessage) *chatRun {
 	default:
 		return nil
 	}
-	ext.lastSeen = time.Now()
 	return nil
 }
 
@@ -225,25 +222,27 @@ func (s *Server) heartbeat(ext *extension) {
 	defer ticker.Stop()
 	idle := time.NewTimer(idleTimeout)
 	defer idle.Stop()
+	var nonce uint64
 	for {
 		select {
 		case <-ext.ctx.Done():
 			return
 		case <-idle.C:
 			s.mu.Lock()
-			left := idleTimeout - time.Since(ext.lastSeen)
+			left := idleTimeout - time.Since(ext.lastPong)
 			if left <= 0 {
 				s.detachLocked(ext)
 			}
 			s.mu.Unlock()
 			if left <= 0 {
+				_ = ext.conn.CloseNow()
 				return
 			}
 			idle.Reset(left)
 		case <-ticker.C:
+			nonce++
 			s.mu.Lock()
-			ext.nonce++
-			nonce := ext.nonce
+			ext.pendingNonce = nonce
 			s.mu.Unlock()
 			ctx, cancel := context.WithTimeout(ext.ctx, wsWriteTimeout)
 			err := ext.write(ctx, map[string]any{"type": "gw:ping", "nonce": nonce})

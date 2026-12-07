@@ -1,6 +1,8 @@
 export const NET_SOURCE = '__GEMINI_TAB2API_NET__';
 export const TAB_PORT = 'gemini-tab2api-tab';
 export const GEMINI_PREFIX = 'https://gemini.google.com/';
+export const GEMINI_CONVERSATION = /^https:\/\/gemini\.google\.com\/app\/[a-zA-Z\d_-]+$/;
+export const isGeminiApp = (url = '') => url === `${GEMINI_PREFIX}app` || GEMINI_CONVERSATION.test(url);
 
 export type Transport = 'fetch' | 'xhr';
 export type EndReason = 'load' | 'abort' | 'timeout' | 'error';

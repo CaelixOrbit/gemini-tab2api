@@ -1,5 +1,7 @@
 import type { Browser, PublicPath } from 'wxt/browser';
-import { GEMINI_PREFIX, TAB_PORT, type FromTab, type StreamError, type TabReady, type ToTab } from '../lib/protocol';
+import {
+  GEMINI_CONVERSATION, GEMINI_PREFIX, isGeminiApp, TAB_PORT, type FromTab, type StreamError, type TabReady, type ToTab,
+} from '../lib/protocol';
 
 type Bootstrap = {
   protocol: 1;
@@ -23,7 +25,6 @@ type Connection = { socket: WebSocket; acknowledged: boolean; lastStatus?: strin
 type Chat = { requestId: string; connection: Connection; document?: TabDocument };
 
 const CONNECT_ALARM = 'gemini-tab2api-connect';
-const CONVERSATION = /^https:\/\/gemini\.google\.com\/app\/[a-z\d_-]+$/i;
 
 function blockedAccess(url: string): 'login_required' | 'restricted' | undefined {
   if (url.startsWith('https://accounts.google.com/')) return 'login_required';
@@ -65,26 +66,18 @@ export default defineBackground(() => {
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
   async function selectTab(): Promise<Selection> {
-    const [tabs, [focused]] = await Promise.all([
-      browser.tabs.query({}),
-      browser.tabs.query({ active: true, lastFocusedWindow: true }),
-    ]);
-    const ordered = tabs.sort((a, b) =>
-      Number(b.id === focused?.id) - Number(a.id === focused?.id) || Number(b.active) - Number(a.active));
-    let fallback: Selection = { access: 'unknown' };
-    let blocked: Selection | undefined;
-    for (const tab of ordered) {
-      if (tab.id === undefined) continue;
-      const url = tab.pendingUrl ?? tab.url ?? '';
-      const access = blockedAccess(url);
-      if (access) blocked ??= { access, tab };
-      if (!url.startsWith(GEMINI_PREFIX)) continue;
-      const document = tab.pendingUrl && tab.pendingUrl !== tab.url ? undefined : documents.get(tab.id);
-      if (document?.ready?.loggedIn) return { access: 'ready', tab, document };
-      if (document?.ready?.loginRequired) blocked ??= { access: 'login_required', tab, document };
-      if (!fallback.tab) fallback = { access: 'unknown', tab, document };
-    }
-    return blocked ?? fallback;
+    const [tab] = await browser.tabs.query({ active: true, lastFocusedWindow: true });
+    if (tab?.id === undefined) return { access: 'unknown' };
+    const url = tab.pendingUrl ?? tab.url ?? '';
+    const blocked = blockedAccess(url);
+    if (blocked) return { access: blocked, tab };
+    if (!isGeminiApp(url)) return { access: 'unknown' };
+
+    const document = tab.pendingUrl || tab.status === 'loading' ? undefined : documents.get(tab.id);
+    const ready = document?.ready;
+    if (!ready || !isGeminiApp(ready.url)) return { access: 'unknown', tab };
+    const access = ready.loggedIn ? 'ready' : ready.loginRequired ? 'login_required' : 'unknown';
+    return { access, tab, document };
   }
 
   async function publishStatus(force = false): Promise<void> {
@@ -97,7 +90,7 @@ export default defineBackground(() => {
       type: 'ext:status', access, availableModels: document?.ready?.availableModels ?? [],
       tabs: tab ? [{
         id: tab.id, state: document && active?.document === document ? 'leased' : access === 'ready' ? 'idle' : 'opening',
-        ...(url && CONVERSATION.test(url) ? { conversationUrl: url } : {}),
+        ...(url && GEMINI_CONVERSATION.test(url) ? { conversationUrl: url } : {}),
       }] : [],
     };
     const frame = JSON.stringify(status);

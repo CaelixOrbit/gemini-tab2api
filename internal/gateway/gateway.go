@@ -20,26 +20,28 @@ const (
 )
 
 type Options struct {
-	Env           string
-	InstanceID    string
-	ProfileID     string
-	PairingKey    string
-	ListenHost    string
-	Port          int
-	APIKey        string
-	DefaultModel  string
-	DefaultEffort string
-	QueueTimeout  time.Duration
-	RunTimeout    time.Duration
-	MaxWarmTabs   int
-	Logger        *log.Logger
+	Env             string
+	InstanceID      string
+	ProfileID       string
+	PairingKey      string
+	ExtensionOrigin string
+	ListenHost      string
+	Port            int
+	APIKey          string
+	DefaultModel    string
+	DefaultEffort   string
+	QueueTimeout    time.Duration
+	RunTimeout      time.Duration
+	MaxWarmTabs     int
+	Logger          *log.Logger
 }
 
 type Server struct {
-	opts Options
-	http *http.Server
-	ctx  context.Context
-	stop context.CancelFunc
+	opts   Options
+	http   *http.Server
+	ctx    context.Context
+	stop   context.CancelFunc
+	paired sync.Once
 
 	mu     sync.Mutex
 	addr   net.Addr

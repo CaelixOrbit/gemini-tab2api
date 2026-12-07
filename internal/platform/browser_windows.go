@@ -3,7 +3,7 @@
 package platform
 
 import (
-	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -75,9 +75,8 @@ func envOr(name, fallback string) string {
 }
 
 type browserProcess struct {
-	mu     sync.Mutex
-	handle windows.Handle
-	job    windows.Handle
+	mu  sync.Mutex
+	job windows.Handle
 }
 
 func (b *ManagedBrowser) start(args []string) error {
@@ -125,53 +124,36 @@ func (b *ManagedBrowser) start(args []string) error {
 		}
 	}()
 	if err := windows.AssignProcessToJobObject(job, info.Process); err != nil {
-		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-			return err
-		}
-		windows.CloseHandle(job)
-		job = 0
+		return fmt.Errorf("assign browser to job object: %w", err)
 	}
 	if _, err := windows.ResumeThread(info.Thread); err != nil {
 		return err
 	}
-	p := &browserProcess{handle: info.Process, job: job}
+	p := &browserProcess{job: job}
 	job = 0
 	started = true
 	b.PID = int(info.ProcessId)
 	b.stop = p.stop
-	go p.wait(b.done)
+	go p.wait(info.Process, b.done)
 	return nil
 }
 
-func (p *browserProcess) wait(done chan struct{}) {
-	windows.WaitForSingleObject(p.handle, windows.INFINITE)
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.job != 0 {
-		windows.CloseHandle(p.job)
-		p.job = 0
-	}
-	windows.CloseHandle(p.handle)
-	p.handle = 0
+func (p *browserProcess) wait(process windows.Handle, done chan struct{}) {
+	windows.WaitForSingleObject(process, windows.INFINITE)
+	_ = p.stop()
+	windows.CloseHandle(process)
 	close(done)
 }
 
 func (p *browserProcess) stop() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.job != 0 {
-		if err := windows.CloseHandle(p.job); err != nil {
-			return err
-		}
-		p.job = 0
+	if p.job == 0 {
 		return nil
 	}
-	if p.handle != 0 {
-		if err := windows.TerminateProcess(p.handle, 1); err != nil {
-			if event, _ := windows.WaitForSingleObject(p.handle, 0); event != windows.WAIT_OBJECT_0 {
-				return err
-			}
-		}
+	if err := windows.CloseHandle(p.job); err != nil {
+		return err
 	}
+	p.job = 0
 	return nil
 }
