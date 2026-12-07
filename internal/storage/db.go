@@ -5,8 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net/url"
-	"path/filepath"
 
 	_ "modernc.org/sqlite"
 )
@@ -43,7 +41,7 @@ type DB struct {
 }
 
 func OpenDB(path string) (*DB, error) {
-	dsn := "file:" + url.PathEscape(filepath.ToSlash(path)) + "?_busy_timeout=5000&_journal_mode=WAL&_foreign_keys=ON"
+	dsn := path + "?_busy_timeout=5000&_journal_mode=WAL&_foreign_keys=ON"
 	conn, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
