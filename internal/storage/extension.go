@@ -20,7 +20,7 @@ func NewPairingKey() (string, error) {
 }
 
 func SyncExtension(extDir string, assets fs.FS, bootstrap BridgeBootstrap) error {
-	if err := os.RemoveAll(extDir); err != nil {
+	if err := os.MkdirAll(extDir, 0700); err != nil {
 		return err
 	}
 	if err := fs.WalkDir(assets, ".", func(path string, entry fs.DirEntry, err error) error {

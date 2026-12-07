@@ -3,9 +3,7 @@
 package platform
 
 import (
-	"context"
 	"errors"
-	"os"
 	"os/exec"
 	"syscall"
 )
@@ -21,10 +19,6 @@ func findBrowser(kind BrowserKind) string {
 		}
 	}
 	return ""
-}
-
-func stopRegistrationBrowser(_ context.Context, process *os.Process) error {
-	return process.Signal(syscall.SIGTERM)
 }
 
 func (b *ManagedBrowser) start(args []string) error {

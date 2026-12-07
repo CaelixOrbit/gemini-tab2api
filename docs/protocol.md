@@ -29,7 +29,7 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 | 模块路径 | 核心职责 |
 | :--- | :--- |
 | `internal/storage` | 读写明文 `config.json` 静态设置；使用纯 Go 驱动 `modernc.org/sqlite` 管理多轮会话路由指针与轻量请求摘要。 |
-| `internal/platform` | 跨平台（Windows / macOS / Linux）Chromium 浏览器探测与托管。`auto` 模式优先探测 Chrome，缺失时自动回退至预装 Edge；通过进程树绑定（Windows Job Object / Unix 进程组）确保主程序退出时干净回收托管浏览器，并支持无重启窗口前后台句柄切换。 |
+| `internal/platform` | 跨平台（Windows / macOS / Linux）Chromium 浏览器探测与托管。`auto` 模式优先探测 Edge，缺失时回退到 Chrome；通过进程树绑定（Windows Job Object / Unix 进程组）确保主程序退出时干净回收托管浏览器，并支持无重启窗口前后台句柄切换。 |
 | `internal/gateway` | 基于 Go 标准库与 `github.com/coder/websocket` 提供 OpenAI HTTP/SSE 接口、本地 WebSocket 调度中心、内存并发锁与有界等待队列、以及工具编解码。 |
 | `extension/` | 基于 WXT 构建的 Chrome/Edge 通用 MV3 扩展。构建产物 `extension/.output/chrome-mv3/` 内嵌进发行版单文件可执行程序，运行期解包至环境私有目录，**构建产物内不含任何密钥**。 |
 | `frontend/` & Wails v3 | React/TypeScript 桌面控制面板与系统托盘，通过 Wails 绑定读取脱敏状态、一键复制 `api_key`、调整 `max_warm_tabs` 等配置及唤起托管登录窗口。 |
@@ -48,7 +48,7 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 - 用户数据根目录：Windows 取 `%LocalAppData%`，macOS 取 `~/Library/Application Support`，Linux 取 `$XDG_DATA_HOME`（缺省 `~/.local/share`）。
 - 浏览器 Profile 隔离：在各自环境目录下按浏览器类型存放于 `profiles/chrome/` 与 `profiles/edge/`，绝不复用或读取用户日常浏览器的 Profile。
 - 启动顺序约束：先取得 OS 级单实例锁，再加载配置、绑定回环端口、准备扩展与当前环境的 `bridge-bootstrap.json`，最后拉起浏览器。若端口被占用则直接报错退出。
-- Windows MVP 缺少 `ext_registered` 时，先用带调试参数的临时 Chromium 打开 `about:blank`，通过回环 WebSocket 执行 `Extensions.loadUnpacked`，核对扩展 ID。扩展注册写入隔离 Profile 的 Secure Preferences，临时浏览器退出后写入空标记。正式 Chromium 仅用 `--user-data-dir`、`--no-first-run`、`--no-default-browser-check` 和 Gemini URL 启动，从 Profile 自动加载扩展；不携带调试参数，以避免触发 BotGuard。正式浏览器启动后若 5 秒内未收到扩展连接，清除标记、关闭浏览器并重新注册和启动一次，再失败则报错退出。
+- Windows MVP 默认优先 Edge，用 `--load-extension` 自动加载解包扩展，5 秒内未连上网关则退出。`--browser chrome` 只用三个基础参数启动 Chrome；3 秒未连上时复制扩展目录并提示首次手动加载，等待连接或浏览器退出。Chrome 后续由同一 Profile 自动加载。启动命令不携带调试或自动化参数，以避免触发 BotGuard。
 
 ## 2. 安全边界与本地认证协议
 
@@ -59,7 +59,7 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
    - 环境安装 UUID（`instanceId`）
    - 受管浏览器 Profile UUID（`profileId`）
    - 256 位本地配对密钥 `pairingKey`（64 位小写 hex）
-3. **私有 Bootstrap 注入**：注册或重注册时将通用扩展解包至当前环境私有目录；每次启动原子写入受当前桌面用户 ACL 保护的 `bridge-bootstrap.json`，已注册时不重建扩展目录：
+3. **私有 Bootstrap 注入**：每次启动将通用扩展就地同步到当前环境的私有目录，不删除目录，并原子写入受当前桌面用户 ACL 保护的 `bridge-bootstrap.json`：
    ```json
    {
      "protocol": 1,

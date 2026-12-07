@@ -3,13 +3,10 @@
 package platform
 
 import (
-	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"unsafe"
@@ -80,10 +77,6 @@ func envOr(name, fallback string) string {
 type browserProcess struct {
 	mu  sync.Mutex
 	job windows.Handle
-}
-
-func stopRegistrationBrowser(ctx context.Context, process *os.Process) error {
-	return exec.CommandContext(ctx, "taskkill", "/PID", strconv.Itoa(process.Pid)).Run()
 }
 
 func (b *ManagedBrowser) start(args []string) error {

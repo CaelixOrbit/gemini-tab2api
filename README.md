@@ -13,11 +13,12 @@ go build -o bin/gemini-tab2api.exe .
 .\bin\gemini-tab2api.exe --dev
 ```
 
-`--dev` 使用独立配置及受管浏览器资料，默认监听 `127.0.0.1:28765`；不加 `--dev` 默认监听 `127.0.0.1:18765`。启动时会显示实际地址、配置路径和运行时解包目录。浏览器默认优先 Chrome，未找到才用 Edge；可在 `config.json` 用 `browser` 或 `browser_path` 显式指定。
+`--dev` 使用独立配置及受管浏览器资料，默认监听 `127.0.0.1:28765`；不加 `--dev` 默认监听 `127.0.0.1:18765`。`--browser auto` 优先 Edge，未找到时选 Chrome；`--browser edge` 或 `--browser chrome` 指定浏览器。不传该参数时使用 `config.json` 的 `browser`，也可用 `browser_path` 指定对应的可执行文件。
 
-单个 EXE 内嵌扩展。没有 `ext_registered` 时，程序解包扩展并写入私有 `bridge-bootstrap.json`，再用临时浏览器打开 `about:blank`，通过本机 DevTools WebSocket 将扩展注册到隔离 Profile。临时浏览器退出后写入空标记；后续启动保留扩展目录，只原子替换 bootstrap。
+- **Edge** 自动加载扩展；5 秒内未连接网关则报错退出。
+- **Chrome** 纯净启动，3 秒内未连接时会复制解包目录并提示首次手动加载。请在受管 Chrome 打开 `chrome://extensions`，开启【开发者模式】，点击【加载已解压的扩展程序】，粘贴路径（若复制失败则使用终端显示的路径），再刷新 Gemini 标签页。后续启动由同一 Profile 自动加载。
 
-正式浏览器用同一个 Profile，只带 `--user-data-dir`、`--no-first-run`、`--no-default-browser-check` 和 Gemini URL。调试参数只用于临时注册，不带入常驻进程，以避免触发 Gemini 的 BotGuard。可直接在正式窗口登录和对话。若 5 秒内扩展未连上，程序会清除标记，关闭浏览器并重新注册、重启一次；再次失败则报错退出。
+程序每次启动都就地同步内嵌扩展，不重建解包目录。两种浏览器都不带调试或自动化参数，以免触发 Gemini 的 BotGuard。扩展连接后终端显示网关地址、配置路径和解包目录。
 
 ## 请求示例（Windows PowerShell）
 
