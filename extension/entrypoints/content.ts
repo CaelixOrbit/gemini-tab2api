@@ -26,9 +26,8 @@ const REPLY_TIMEOUT = 300_000;
 const IDLE_STABILITY = 120;
 const UNCONFIRMED_FAILURE_GRACE = 1_000;
 
-function transportError({ reason, httpStatus }: Extract<NetMessage, { phase: 'end' }>): dom.GeminiError | undefined {
-  if (reason === 'load') {
-    if (httpStatus === undefined || isSuccess(httpStatus)) return;
+function transportError({ reason, httpStatus }: Extract<NetMessage, { phase: 'end' }>): dom.GeminiError {
+  if (httpStatus !== undefined && !isSuccess(httpStatus)) {
     if (httpStatus === 401) return dom.loginError();
     if (httpStatus === 403) return new dom.GeminiError('gemini_access_denied', 'Gemini denied the request.', 403);
     if (httpStatus === 429) return new dom.GeminiError('rate_limit_exceeded', 'Gemini is rate limiting requests.', 429);
@@ -206,12 +205,16 @@ export default defineContentScript({
         if (run.reply.text !== previous) run.snapshotAt = performance.now();
       } else if (data.phase === 'end') {
         capture.ended = true;
-        const error = transportError(data);
-        if (error && (run.capture || run.candidates.size === 1)) {
-          run.failure = { error, at: performance.now() };
-        } else if (!error && run.capture) {
-          run.loadedAt = performance.now();
+        run.candidates.delete(data.id);
+        if (!run.capture) return;
+        if (data.httpStatus === undefined || isSuccess(data.httpStatus)) {
+          if (data.reason === 'abort') return;
+          if (data.reason === 'load') {
+            run.loadedAt = performance.now();
+            return;
+          }
         }
+        run.failure = { error: transportError(data), at: performance.now() };
       }
     });
 
