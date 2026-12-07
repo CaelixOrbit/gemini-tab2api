@@ -15,7 +15,7 @@ go build -o bin/gemini-tab2api.exe .
 
 `--dev` 使用独立配置及受管浏览器资料，默认监听 `127.0.0.1:28765`；不加 `--dev` 默认监听 `127.0.0.1:18765`。`--browser auto` 优先 Edge，未找到时选 Chrome；`--browser edge` 或 `--browser chrome` 指定浏览器。不传该参数时使用 `config.json` 的 `browser`，也可用 `browser_path` 指定对应的可执行文件。
 
-- **Edge** 自动加载扩展；5 秒内未连接网关则报错退出。
+- **Edge** 自动加载扩展；15 秒内未连接网关则报错退出。
 - **Chrome** 纯净启动，3 秒内未连接时会复制解包目录并提示首次手动加载。请在受管 Chrome 打开 `chrome://extensions`，开启【开发者模式】，点击【加载已解压的扩展程序】，粘贴路径（若复制失败则使用终端显示的路径），再刷新 Gemini 标签页。后续启动由同一 Profile 自动加载。
 
 程序每次启动都就地同步内嵌扩展，不重建解包目录。两种浏览器都不带调试或自动化参数，以免触发 Gemini 的 BotGuard。扩展连接后终端显示网关地址、配置路径和解包目录。

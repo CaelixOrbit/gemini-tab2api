@@ -152,7 +152,7 @@ func run(ctx context.Context, dev bool, browserOverride string) error {
 		return err
 	}
 
-	connectTimeout := 5 * time.Second
+	connectTimeout := 15 * time.Second
 	if browser.Kind == platform.BrowserChrome {
 		connectTimeout = 3 * time.Second
 	}
@@ -172,7 +172,7 @@ func run(ctx context.Context, dev bool, browserOverride string) error {
 				continue
 			}
 			if browser.Kind == platform.BrowserEdge {
-				return errors.Join(errors.New("Edge extension did not connect within 5 seconds"), managed.Close())
+				return errors.Join(errors.New("Edge extension did not connect within 15 seconds"), managed.Close())
 			}
 			clipboard := make([]byte, 0, 2*len(e.ExtensionDir))
 			for _, unit := range utf16.Encode([]rune(e.ExtensionDir)) {

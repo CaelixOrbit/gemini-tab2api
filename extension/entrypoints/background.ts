@@ -159,7 +159,7 @@ export default defineBackground(() => {
     if (connection || connecting || retryTimer !== undefined) return;
     connecting = true;
     try {
-      const response = await fetch(browser.runtime.getURL('bridge-bootstrap.json' as PublicPath));
+      const response = await fetch(`${browser.runtime.getURL('bridge-bootstrap.json' as PublicPath)}?v=${Date.now()}`, { cache: 'no-store' });
       if (!response.ok) throw new Error('Bridge bootstrap is unavailable.');
       const { protocol, env, instanceId, profileId, wsUrl, pairingKey } = await response.json() as Bootstrap;
       const url = new URL(wsUrl);
