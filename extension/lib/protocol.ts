@@ -1,0 +1,48 @@
+export const NET_SOURCE = '__GEMINI_TAB2API_NET__';
+export const TAB_PORT = 'gemini-tab2api-tab';
+export const GEMINI_PREFIX = 'https://gemini.google.com/';
+
+export type Transport = 'fetch' | 'xhr';
+export type EndReason = 'load' | 'abort' | 'timeout' | 'error';
+export type NetMessage = {
+  source: typeof NET_SOURCE;
+  endpoint: 'process_session';
+  id: number;
+  transport: Transport;
+} & (
+  | { phase: 'request'; startedAt: number }
+  | { phase: 'snapshot'; text: string }
+  | { phase: 'end'; reason: EndReason; httpStatus?: number }
+);
+
+export type RunChat = {
+  type: 'run_chat';
+  requestId: string;
+  model: string;
+  reasoningEffort: string;
+  prompt: string;
+};
+export type ToTab = RunChat | { type: 'abort_chat'; requestId: string };
+
+export type StreamError = {
+  type: 'ext:stream_error';
+  requestId: string;
+  code: string;
+  message: string;
+  httpStatus: number;
+};
+export type Terminal = StreamError
+  | { type: 'ext:stream_done'; requestId: string; source: 'network'; conversationUrl: string }
+  | { type: 'ext:request_cancelled'; requestId: string };
+export type TabEvent = Terminal
+  | { type: 'ext:stream_delta'; requestId: string; channel: 'text'; delta: string };
+export type TabReady = {
+  type: 'tab:ready';
+  url: string;
+  loggedIn: boolean;
+  loginRequired?: boolean;
+  availableModels?: string[];
+};
+export type FromTab = TabReady | { type: 'tab:event'; event: TabEvent };
+
+export const isSuccess = (status: number) => status >= 200 && status < 300;
