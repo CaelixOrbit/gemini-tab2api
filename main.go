@@ -29,7 +29,6 @@ var extensionAssets embed.FS
 
 func main() {
 	dev := flag.Bool("dev", false, "use the isolated development environment")
-	login := flag.Bool("login", false, "open the Windows login browser before starting the bridge")
 	version := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 	if *version {
@@ -39,12 +38,12 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	if err := run(ctx, *dev, *login); err != nil {
+	if err := run(ctx, *dev); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, dev, login bool) error {
+func run(ctx context.Context, dev bool) error {
 	e, err := env.Resolve(dev)
 	if err != nil {
 		return err
@@ -123,51 +122,90 @@ func run(ctx context.Context, dev, login bool) error {
 		Protocol: 1, Env: e.Mode, InstanceID: instanceID, ProfileID: profileID,
 		WSURL: "ws://" + addr.String() + "/ws", PairingKey: pairingKey,
 	}
-	if err := storage.SyncExtension(e.ExtensionDir, assets, bootstrap); err != nil {
-		return fmt.Errorf("unpack extension: %w", err)
-	}
-	if ctx.Err() != nil {
-		return nil
-	}
 	profileDir := e.ProfileDir(kind)
-	if runtime.GOOS == "windows" {
-		ready := filepath.Join(e.DataDir, "profile_ready")
-		if login {
-			if err := os.Remove(ready); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return fmt.Errorf("reset profile_ready: %w", err)
-			}
+	registered := filepath.Join(e.DataDir, "ext_registered")
+	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			return nil
 		}
-		if _, err := os.Stat(ready); errors.Is(err, os.ErrNotExist) {
-			fmt.Println("请在弹出的浏览器中登录 Google 账号，看到聊天界面后直接关闭浏览器窗口即可自动接入扩展")
-			err := platform.LaunchLogin(ctx, browser, profileDir)
-			if ctx.Err() != nil {
-				return nil
+		if _, err := os.Stat(registered); errors.Is(err, os.ErrNotExist) {
+			if err := storage.SyncExtension(e.ExtensionDir, assets, bootstrap); err != nil {
+				return fmt.Errorf("unpack extension: %w", err)
 			}
-			if err != nil {
-				return fmt.Errorf("login browser: %w", err)
+			if err := platform.RegisterExtension(ctx, browser, profileDir, e.ExtensionDir, extensionID); err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				return fmt.Errorf("register extension: %w", err)
 			}
-			if err := os.WriteFile(ready, nil, 0600); err != nil {
-				return fmt.Errorf("write profile_ready: %w", err)
+			if err := os.WriteFile(registered, nil, 0600); err != nil {
+				return fmt.Errorf("write ext_registered: %w", err)
 			}
 		} else if err != nil {
-			return fmt.Errorf("check profile_ready: %w", err)
+			return fmt.Errorf("check ext_registered: %w", err)
+		} else {
+			f, err := os.CreateTemp(e.DataDir, ".bridge-bootstrap-*")
+			if err != nil {
+				return fmt.Errorf("prepare bridge bootstrap: %w", err)
+			}
+			defer os.Remove(f.Name())
+			if err := errors.Join(json.NewEncoder(f).Encode(bootstrap), f.Close()); err != nil {
+				return fmt.Errorf("write bridge bootstrap: %w", err)
+			}
+			if err := os.Rename(f.Name(), filepath.Join(e.ExtensionDir, "bridge-bootstrap.json")); err != nil {
+				return fmt.Errorf("replace bridge bootstrap: %w", err)
+			}
+		}
+		server.NotifyBrowserStopped()
+		managed, err := platform.LaunchBrowser(ctx, browser, profileDir, platform.GeminiAppURL)
+		if errors.Is(err, context.Canceled) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+
+		deadline := time.NewTimer(5 * time.Second)
+		poll := time.NewTicker(100 * time.Millisecond)
+		connected := false
+	waitForExtension:
+		for {
+			select {
+			case <-poll.C:
+				if server.IsExtensionConnected() {
+					connected = true
+					break waitForExtension
+				}
+			case <-deadline.C:
+				break waitForExtension
+			case <-ctx.Done():
+				break waitForExtension
+			case <-managed.Done():
+				break waitForExtension
+			}
+		}
+		poll.Stop()
+		deadline.Stop()
+		if ctx.Err() != nil {
+			return managed.Close()
+		}
+		if connected {
+			fmt.Printf("Gateway: http://%s\nConfig: %s\nUnpacked extension: %s\n", addr, e.ConfigPath, e.ExtensionDir)
+			fmt.Println("Sign in on the managed Gemini tab and keep it active.")
+			select {
+			case <-ctx.Done():
+			case <-managed.Done():
+			}
+			return managed.Close()
+		}
+		if err := os.Remove(registered); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return errors.Join(fmt.Errorf("reset ext_registered: %w", err), managed.Close())
+		}
+		if err := managed.Close(); err != nil {
+			return err
 		}
 	}
-	managed, err := platform.LaunchBrowser(ctx, browser, profileDir, e.ExtensionDir, extensionID, platform.GeminiAppURL)
-	if errors.Is(err, context.Canceled) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	fmt.Printf("Gateway: http://%s\nConfig: %s\nUnpacked extension: %s\n", addr, e.ConfigPath, e.ExtensionDir)
-	fmt.Println("Keep the managed Gemini tab active.")
-
-	select {
-	case <-ctx.Done():
-	case <-managed.Done():
-	}
-	return managed.Close()
+	return errors.New("extension did not connect within 5 seconds after re-registration")
 }
 
 func embeddedExtensionID(assets fs.FS) (string, error) {

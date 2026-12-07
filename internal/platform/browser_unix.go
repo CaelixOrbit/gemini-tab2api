@@ -5,6 +5,7 @@ package platform
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
 	"syscall"
 )
@@ -22,8 +23,12 @@ func findBrowser(kind BrowserKind) string {
 	return ""
 }
 
-func (b *ManagedBrowser) start(_ context.Context, args []string, extensionDir, _, startURL string) error {
-	cmd := exec.Command(b.Path, append(args, "--load-extension="+extensionDir, startURL)...)
+func stopRegistrationBrowser(_ context.Context, process *os.Process) error {
+	return process.Signal(syscall.SIGTERM)
+}
+
+func (b *ManagedBrowser) start(args []string) error {
+	cmd := exec.Command(b.Path, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		return err

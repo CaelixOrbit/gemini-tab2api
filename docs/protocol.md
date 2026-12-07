@@ -47,8 +47,8 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 
 - 用户数据根目录：Windows 取 `%LocalAppData%`，macOS 取 `~/Library/Application Support`，Linux 取 `$XDG_DATA_HOME`（缺省 `~/.local/share`）。
 - 浏览器 Profile 隔离：在各自环境目录下按浏览器类型存放于 `profiles/chrome/` 与 `profiles/edge/`，绝不复用或读取用户日常浏览器的 Profile。
-- 启动顺序约束：先取得 OS 级单实例锁，再加载配置、绑定回环端口、解包内嵌扩展并写入当前环境的 `bridge-bootstrap.json`，最后拉起浏览器。若端口被占用则直接报错退出。
-- Windows MVP 分两阶段启动。当前环境无 `profile_ready` 或指定 `--login` 时，先用隔离 Profile 打开不启用调试的 Gemini 窗口，让用户手动登录 Google；浏览器正常退出后写入空标记。第二阶段用同一 Profile 启动受管 Chromium，从 `DevToolsActivePort` 取得回环 WebSocket 地址，通过 `Extensions.loadUnpacked` 装入扩展并核对 ID，再用 `Target.createTarget` 打开 Gemini。随后立即断开调试 WebSocket，不再发送 CDP 命令；监听由浏览器持有，随浏览器退出回收，与业务 WebSocket 分离。启动握手失败即回收进程并报错。
+- 启动顺序约束：先取得 OS 级单实例锁，再加载配置、绑定回环端口、准备扩展与当前环境的 `bridge-bootstrap.json`，最后拉起浏览器。若端口被占用则直接报错退出。
+- Windows MVP 缺少 `ext_registered` 时，先用带调试参数的临时 Chromium 打开 `about:blank`，通过回环 WebSocket 执行 `Extensions.loadUnpacked`，核对扩展 ID。扩展注册写入隔离 Profile 的 Secure Preferences，临时浏览器退出后写入空标记。正式 Chromium 仅用 `--user-data-dir`、`--no-first-run`、`--no-default-browser-check` 和 Gemini URL 启动，从 Profile 自动加载扩展；不携带调试参数，以避免触发 BotGuard。正式浏览器启动后若 5 秒内未收到扩展连接，清除标记、关闭浏览器并重新注册和启动一次，再失败则报错退出。
 
 ## 2. 安全边界与本地认证协议
 
@@ -59,7 +59,7 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
    - 环境安装 UUID（`instanceId`）
    - 受管浏览器 Profile UUID（`profileId`）
    - 256 位本地配对密钥 `pairingKey`（64 位小写 hex）
-3. **私有 Bootstrap 注入**：程序启动后将通用扩展解包至当前环境私有目录，原子写入受当前桌面用户 ACL 保护的 `bridge-bootstrap.json`：
+3. **私有 Bootstrap 注入**：注册或重注册时将通用扩展解包至当前环境私有目录；每次启动原子写入受当前桌面用户 ACL 保护的 `bridge-bootstrap.json`，已注册时不重建扩展目录：
    ```json
    {
      "protocol": 1,
