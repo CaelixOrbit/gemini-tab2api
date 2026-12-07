@@ -1,0 +1,286 @@
+package gateway
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+const (
+	handshakeTimeout = 5 * time.Second
+	wsWriteTimeout   = 5 * time.Second
+	pingInterval     = 20 * time.Second
+	idleTimeout      = 60 * time.Second
+	abortGrace       = 5 * time.Second
+)
+
+type extension struct {
+	conn   *websocket.Conn
+	ctx    context.Context
+	cancel context.CancelFunc
+	ready  chan struct{}
+
+	access   string
+	models   []string
+	nonce    uint64
+	lastSeen time.Time
+	queue    []chan struct{}
+	run      *chatRun
+}
+
+type chatRun struct {
+	id      string
+	deltas  chan string
+	done    chan struct{}
+	discard chan struct{}
+	result  extensionMessage
+}
+
+func (e *extension) beginLocked() *chatRun {
+	e.run = &chatRun{
+		id: uuidV4(), deltas: make(chan string, 4), done: make(chan struct{}), discard: make(chan struct{}),
+	}
+	return e.run
+}
+
+func (e *extension) wakeNextLocked() {
+	if e.run == nil && len(e.queue) != 0 {
+		select {
+		case e.queue[0] <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (r *chatRun) finished() bool {
+	select {
+	case <-r.done:
+		return true
+	default:
+		return false
+	}
+}
+
+type extensionHello struct {
+	Type       string `json:"type"`
+	Protocol   int    `json:"protocol"`
+	Env        string `json:"env"`
+	InstanceID string `json:"instanceId"`
+	ProfileID  string `json:"profileId"`
+	PairingKey string `json:"pairingKey"`
+}
+
+type extensionMessage struct {
+	Type            string   `json:"type"`
+	Nonce           *uint64  `json:"nonce"`
+	Access          string   `json:"access"`
+	AvailableModels []string `json:"availableModels"`
+	RequestID       string   `json:"requestId"`
+	Channel         string   `json:"channel"`
+	Delta           string   `json:"delta"`
+	Code            string   `json:"code"`
+	Message         string   `json:"message"`
+	HTTPStatus      int      `json:"httpStatus"`
+	RetryAfterSec   int      `json:"retryAfterSec"`
+}
+
+func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
+	origins := r.Header.Values("Origin")
+	if len(origins) != 1 || !extensionOrigin(origins[0]) {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: []string{"chrome-extension://*"}})
+	if err != nil {
+		return
+	}
+	conn.SetReadLimit(maxReplyBytes)
+	defer conn.CloseNow()
+
+	ctx, stop := context.WithCancel(s.ctx)
+	defer stop()
+	helloCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
+	kind, data, err := conn.Read(helloCtx)
+	if err != nil || kind != websocket.MessageText {
+		return
+	}
+	var hello extensionHello
+	if json.Unmarshal(data, &hello) != nil || hello.Type != "ext:hello" || hello.Protocol != 1 ||
+		hello.Env != s.opts.Env || hello.InstanceID != s.opts.InstanceID || hello.ProfileID != s.opts.ProfileID ||
+		s.opts.PairingKey == "" || subtle.ConstantTimeCompare([]byte(hello.PairingKey), []byte(s.opts.PairingKey)) != 1 {
+		return
+	}
+
+	ext := &extension{conn: conn, ctx: ctx, cancel: stop, ready: make(chan struct{}), access: "unknown", lastSeen: time.Now()}
+	s.mu.Lock()
+	if helloCtx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.detachLocked(s.active)
+	s.active = ext
+	s.mu.Unlock()
+	defer s.disconnect(ext)
+
+	ack := map[string]any{
+		"type": "gw:hello_ack", "connectionId": uuidV4(), "capabilities": []string{"singleTabText"},
+		"limits": map[string]any{
+			"maxConcurrency": 1, "maxQueued": maxQueued, "maxWarmTabs": s.opts.MaxWarmTabs,
+			"maxChatBytes": maxChatBytes, "maxReplyBytes": maxReplyBytes,
+			"queueTimeoutMs": s.opts.QueueTimeout.Milliseconds(), "runTimeoutMs": s.opts.RunTimeout.Milliseconds(),
+		},
+	}
+	if ext.write(helloCtx, ack) != nil || ext.write(helloCtx, map[string]string{"type": "gw:get_status"}) != nil {
+		return
+	}
+	cancel()
+	close(ext.ready)
+	go s.heartbeat(ext)
+
+	for {
+		kind, data, err := conn.Read(ctx)
+		if err != nil || kind != websocket.MessageText {
+			return
+		}
+		var msg extensionMessage
+		if json.Unmarshal(data, &msg) != nil {
+			continue
+		}
+		if run := s.dispatch(ext, msg); run != nil {
+			select {
+			case run.deltas <- msg.Delta:
+			case <-run.discard:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+func extensionOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	return err == nil && u.Scheme == "chrome-extension" && u.Host != "" && origin == "chrome-extension://"+u.Host
+}
+
+func (e *extension) write(ctx context.Context, msg any) error {
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	return e.conn.Write(ctx, websocket.MessageText, data)
+}
+
+func (s *Server) dispatch(ext *extension, msg extensionMessage) *chatRun {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active != ext {
+		return nil
+	}
+	switch msg.Type {
+	case "ext:pong":
+		if msg.Nonce != nil && (*msg.Nonce == 0 || *msg.Nonce != ext.nonce) {
+			return nil
+		}
+	case "ext:status":
+		switch msg.Access {
+		case "unknown", "ready", "login_required", "restricted":
+			ext.access, ext.models = msg.Access, msg.AvailableModels
+		default:
+			return nil
+		}
+	case "ext:stream_delta", "ext:stream_done", "ext:stream_error", "ext:request_cancelled":
+		run := ext.run
+		if run == nil || run.id != msg.RequestID || run.finished() {
+			return nil
+		}
+		if msg.Type == "ext:stream_delta" {
+			if msg.Channel != "text" && msg.Channel != "thinking" {
+				return nil
+			}
+			ext.lastSeen = time.Now()
+			if msg.Channel == "text" && msg.Delta != "" {
+				return run
+			}
+			return nil
+		}
+		run.result = msg
+		close(run.done)
+	default:
+		return nil
+	}
+	ext.lastSeen = time.Now()
+	return nil
+}
+
+func (s *Server) heartbeat(ext *extension) {
+	ticker := time.NewTicker(pingInterval)
+	defer ticker.Stop()
+	idle := time.NewTimer(idleTimeout)
+	defer idle.Stop()
+	for {
+		select {
+		case <-ext.ctx.Done():
+			return
+		case <-idle.C:
+			s.mu.Lock()
+			left := idleTimeout - time.Since(ext.lastSeen)
+			if left <= 0 {
+				s.detachLocked(ext)
+			}
+			s.mu.Unlock()
+			if left <= 0 {
+				return
+			}
+			idle.Reset(left)
+		case <-ticker.C:
+			s.mu.Lock()
+			ext.nonce++
+			nonce := ext.nonce
+			s.mu.Unlock()
+			ctx, cancel := context.WithTimeout(ext.ctx, wsWriteTimeout)
+			err := ext.write(ctx, map[string]any{"type": "gw:ping", "nonce": nonce})
+			cancel()
+			if err != nil {
+				s.disconnect(ext)
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) abortAndRelease(ext *extension, run *chatRun) {
+	defer s.release(ext)
+	close(run.discard)
+	if run.finished() || ext.ctx.Err() != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ext.ctx, abortGrace)
+	defer cancel()
+	if ext.write(ctx, map[string]string{"type": "gw:abort_request", "requestId": run.id}) != nil {
+		s.disconnect(ext)
+		return
+	}
+	select {
+	case <-run.done:
+	case <-ctx.Done():
+		if !run.finished() {
+			s.disconnect(ext)
+		}
+	}
+}
+
+func uuidV4() string {
+	var id [16]byte
+	_, _ = rand.Read(id[:])
+	id[6] = (id[6] & 0x0f) | 0x40
+	id[8] = (id[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
+}

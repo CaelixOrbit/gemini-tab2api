@@ -1,0 +1,215 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	maxQueued     = 6
+	maxChatBytes  = 60 << 20
+	maxReplyBytes = 16 << 20
+)
+
+type Options struct {
+	Env           string
+	InstanceID    string
+	ProfileID     string
+	PairingKey    string
+	ListenHost    string
+	Port          int
+	APIKey        string
+	DefaultModel  string
+	DefaultEffort string
+	QueueTimeout  time.Duration
+	RunTimeout    time.Duration
+	MaxWarmTabs   int
+	Logger        *log.Logger
+}
+
+type Server struct {
+	opts Options
+	http *http.Server
+	ctx  context.Context
+	stop context.CancelFunc
+
+	mu     sync.Mutex
+	addr   net.Addr
+	active *extension
+}
+
+func New(opts Options) *Server {
+	if opts.Env == "" {
+		opts.Env = "prod"
+	}
+	if opts.ListenHost == "" || strings.EqualFold(opts.ListenHost, "localhost") {
+		opts.ListenHost = "127.0.0.1"
+	}
+	if opts.Port == 0 {
+		opts.Port = 18765
+		if opts.Env == "dev" {
+			opts.Port = 28765
+		}
+	}
+	if opts.DefaultModel == "" {
+		opts.DefaultModel = "gemini-4-neon"
+	}
+	if opts.DefaultEffort == "" {
+		opts.DefaultEffort = "high"
+	}
+	if opts.QueueTimeout <= 0 {
+		opts.QueueTimeout = 30 * time.Second
+	}
+	if opts.RunTimeout <= 0 {
+		opts.RunTimeout = 330 * time.Second
+	}
+	if opts.MaxWarmTabs <= 0 {
+		opts.MaxWarmTabs = 8
+	}
+	if opts.Logger == nil {
+		opts.Logger = log.Default()
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	s := &Server{opts: opts, ctx: ctx, stop: stop}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ws", s.serveWS)
+	mux.HandleFunc("/v1/models", s.authenticate(http.MethodGet, s.models))
+	mux.HandleFunc("/v1/chat/completions", s.authenticate(http.MethodPost, s.chatCompletions))
+	s.http = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ErrorLog: opts.Logger}
+	return s
+}
+
+func (s *Server) Start() (net.Addr, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx.Err() != nil {
+		return nil, http.ErrServerClosed
+	}
+	if s.addr != nil {
+		return s.addr, nil
+	}
+	if !net.ParseIP(s.opts.ListenHost).IsLoopback() {
+		return nil, errors.New("gateway must listen on a loopback address")
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(s.opts.ListenHost, strconv.Itoa(s.opts.Port)))
+	if err != nil {
+		return nil, err
+	}
+	s.addr = ln.Addr()
+	go func() {
+		if err := s.http.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.opts.Logger.Printf("gateway: HTTP serve: %v", err)
+		}
+	}()
+	return s.addr, nil
+}
+
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.mu.Lock()
+	ext := s.active
+	s.detachLocked(ext)
+	s.stop()
+	s.mu.Unlock()
+	if ext != nil {
+		_ = ext.conn.CloseNow()
+	}
+	if err := s.http.Shutdown(ctx); err != nil {
+		_ = s.http.Close()
+		return err
+	}
+	return nil
+}
+
+func (s *Server) NotifyBrowserStopped() {
+	s.mu.Lock()
+	ext := s.active
+	s.detachLocked(ext)
+	s.mu.Unlock()
+	if ext != nil {
+		_ = ext.conn.CloseNow()
+	}
+}
+
+func (s *Server) IsExtensionConnected() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active != nil
+}
+
+func (s *Server) detachLocked(ext *extension) {
+	if ext != nil && s.active == ext {
+		s.active = nil
+		ext.cancel()
+	}
+}
+
+func (s *Server) disconnect(ext *extension) {
+	s.mu.Lock()
+	s.detachLocked(ext)
+	s.mu.Unlock()
+}
+
+func (s *Server) acquire(ctx context.Context) (*extension, *chatRun, *apiError) {
+	s.mu.Lock()
+	ext := s.active
+	if ext == nil {
+		s.mu.Unlock()
+		return nil, nil, newAPIError(http.StatusServiceUnavailable, "extension_unavailable", "The Gemini extension is not connected.")
+	}
+	if fault := accessError(ext.access); fault != nil {
+		s.mu.Unlock()
+		return nil, nil, fault
+	}
+	if ext.run == nil && len(ext.queue) == 0 {
+		run := ext.beginLocked()
+		s.mu.Unlock()
+		return ext, run, nil
+	}
+	if len(ext.queue) == maxQueued {
+		s.mu.Unlock()
+		return nil, nil, bridgeBusy
+	}
+	ready := make(chan struct{}, 1)
+	ext.queue = append(ext.queue, ready)
+	s.mu.Unlock()
+
+	wait, cancel := context.WithTimeout(ctx, s.opts.QueueTimeout)
+	defer cancel()
+	select {
+	case <-ready:
+	case <-wait.Done():
+	case <-ext.ctx.Done():
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := slices.Index(ext.queue, ready)
+	ext.queue = slices.Delete(ext.queue, i, i+1)
+	if s.active != ext {
+		return nil, nil, extensionDisconnected
+	}
+	if wait.Err() != nil {
+		ext.wakeNextLocked()
+		return nil, nil, bridgeBusy
+	}
+	if fault := accessError(ext.access); fault != nil {
+		ext.wakeNextLocked()
+		return nil, nil, fault
+	}
+	return ext, ext.beginLocked(), nil
+}
+
+func (s *Server) release(ext *extension) {
+	s.mu.Lock()
+	ext.run = nil
+	ext.wakeNextLocked()
+	s.mu.Unlock()
+}
