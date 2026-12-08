@@ -131,8 +131,8 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 ### 4.2 长 Prompt 自动转单个 `.txt` 附件
 
 - **触发阈值**：完整的逻辑 Prompt 由 `<messages>`、启用时的 `<functions>` 和末尾的工具调用规则组成。用 `utf8.RuneCountInString` 统计 Unicode 字符，严格超过 `128,000` 才转换；等于或低于阈值时，提示词格式和附件行为不变。`usage` 仍按逻辑 Prompt 的字符数估算，工具定义只计一次。
-- **虚拟文件**：用一个 UTF-8 `text/plain` 附件保存完整的 `<messages>` 和启用时的 `<functions>`，不写入磁盘，也不把工具调用规则重复放进文件。文件名为 `gt2a_context_tNN_hhhhhh.txt`：`NN` 是请求中 `user` 消息总数（至少两位，不计 `tool` 消息），`hhhhhh` 是实际文件内容的 SHA-256 前 3 字节的小写十六进制。与用户附件重名时按现有规则去重，输入框引用最终文件名。
-- **输入框内容**：以 ``The conversation history and available <functions> are provided in the attached file `gt2a_context_t05_a1b2c3.txt`. Read it carefully and respond to the latest turn.`` 起首，替换为实际文件名。启用工具时，在末尾保留原有 `<gt2a_tool_calls>` 规则；若在规则前重复 `<functions>` 会超过字符阈值，则只在附件中保留完整工具定义。无工具或 `tool_choice: "none"` 时不附加工具定义或调用规则。
+- **虚拟文件**：用一个 UTF-8 `text/plain` 附件保存完整的 `<messages>` 和启用时的 `<functions>`，不写入磁盘，也不把工具调用规则重复放进文件。文件名为 `gt2a_context_mN_hhhhhh.txt`：`N` 是请求中 `messages` 数组的长度，包含所有角色，不单独计内容块或工具调用，也不补零；`hhhhhh` 是实际文件内容的 SHA-256 前 3 字节的小写十六进制。与用户附件重名时按现有规则去重，输入框引用最终文件名。
+- **输入框内容**：以 ``The conversation history and available <functions> are provided in the attached file `gt2a_context_m5_a1b2c3.txt`. Read it carefully and respond to the latest turn.`` 起首，替换为实际文件名。启用工具时，在末尾保留原有 `<gt2a_tool_calls>` 规则；若在规则前重复 `<functions>` 会超过字符阈值，则只在附件中保留完整工具定义。无工具或 `tool_choice: "none"` 时不附加工具定义或调用规则。
 - **附件槽位**：保留本轮用户附件及原有顺序，虚拟文件追加在末尾。转换需要在 10 个附件槽位中保留 1 个，因此最多允许 9 个用户附件；没有空槽时返回 HTTP `400 invalid_attachment`。不转换时仍可带 10 个用户附件。转换不放宽 HTTP 请求体和 WS 任务各自的 64 MiB 限额。
 
 ### 4.3 客户端工具调用（`tool_calls`）编解码协议

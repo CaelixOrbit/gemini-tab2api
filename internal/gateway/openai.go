@@ -177,12 +177,10 @@ func (req *chatRequest) prompt() (preparedPrompt, *apiError) {
 	if json.Unmarshal(req.Messages, &messages) != nil || len(messages) == 0 {
 		return preparedPrompt{}, invalidMessages
 	}
-	lastAssistant, userTurns := -1, 0
+	lastAssistant := -1
 	for i, msg := range messages {
 		if msg.Role == "assistant" {
 			lastAssistant = i
-		} else if msg.Role == "user" {
-			userTurns++
 		}
 	}
 	var attachments []attachment
@@ -262,7 +260,7 @@ func (req *chatRequest) prompt() (preparedPrompt, *apiError) {
 	for _, item := range attachments {
 		names[strings.ToLower(item.Filename)] = 2
 	}
-	filename := names.unique(fmt.Sprintf("gt2a_context_t%02d_%x.txt", userTurns, hash[:3]))
+	filename := names.unique(fmt.Sprintf("gt2a_context_m%d_%x.txt", len(messages), hash[:3]))
 	prepared.attachments = append(attachments, attachment{
 		Filename: filename, MIMEType: "text/plain", Base64: base64.StdEncoding.EncodeToString(contents),
 	})
