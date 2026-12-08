@@ -597,11 +597,6 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if ctx.Err() != nil {
 		return
 	}
-	if fault := s.quotaError(); fault != nil {
-		diagnostic.phase = "quota"
-		diagnostic.reject(w, fault)
-		return
-	}
 	diagnostic.phase = "dispatch"
 	dispatchStart := time.Now()
 	writeCtx, cancel := context.WithTimeout(ext.ctx, wsWriteTimeout)
