@@ -21,6 +21,7 @@ type Run = {
   candidates: Map<number, Capture>;
   capture?: Capture;
   failure?: { error: dom.GeminiError; at: number };
+  stats: { requests: number; early: number; accepted: number; snapshots: number; texts: number; sent: number };
 };
 
 const REPLY_TIMEOUT = 300_000;
@@ -157,9 +158,12 @@ export default defineContentScript({
     }
 
     function delta(run: Run, text: string) {
-      if (text) send({ type: 'tab:event', event: {
-        type: 'ext:stream_delta', requestId: run.requestId, channel: 'text', delta: text,
-      } }, run.port);
+      if (text) {
+        run.stats.sent += text.length;
+        send({ type: 'tab:event', event: {
+          type: 'ext:stream_delta', requestId: run.requestId, channel: 'text', delta: text,
+        } }, run.port);
+      }
     }
 
     function cancel(run: Run) {
@@ -212,6 +216,16 @@ export default defineContentScript({
         }
       }
       active = undefined;
+      console.info('[gt2a] chat', {
+        id: requestId.slice(0, 8),
+        requests: run.stats.requests,
+        early: run.stats.early,
+        accepted: run.stats.accepted,
+        snapshots: run.stats.snapshots,
+        texts: run.stats.texts,
+        sent: run.stats.sent,
+        terminal: terminal.type,
+      });
       send({ type: 'tab:event', event: terminal }, run.port);
       reportReady();
     }
@@ -224,21 +238,28 @@ export default defineContentScript({
           run.controller.signal.aborted || run.submittedAt === undefined ||
           !Number.isSafeInteger(data.id) || data.id <= 0 || (data.transport !== 'fetch' && data.transport !== 'xhr')) return;
       if (data.phase === 'request') {
+        run.stats.requests++;
+        if (Number.isFinite(data.startedAt) && data.startedAt < run.submittedAt) run.stats.early++;
         if (!run.capture && Number.isFinite(data.startedAt) && data.startedAt >= run.submittedAt && data.id > run.lastNetworkId) {
           run.lastNetworkId = data.id;
           run.candidates.set(data.id, { transport: data.transport });
+          run.stats.accepted++;
           run.failure = undefined;
         }
         return;
       }
       const capture = run.candidates.get(data.id);
       if (!capture || capture.transport !== data.transport || capture.ended || (run.capture && run.capture !== capture)) return;
-      if (data.phase === 'snapshot' && typeof data.text === 'string' && isReplyText(data.text)) {
-        run.capture = capture;
-        run.failure = undefined;
-        const previous = run.reply.text;
-        delta(run, run.reply.push(data.text));
-        if (run.reply.text !== previous) run.snapshotAt = performance.now();
+      if (data.phase === 'snapshot' && typeof data.text === 'string') {
+        run.stats.snapshots++;
+        if (isReplyText(data.text)) {
+          run.stats.texts++;
+          run.capture = capture;
+          run.failure = undefined;
+          const previous = run.reply.text;
+          delta(run, run.reply.push(data.text));
+          if (run.reply.text !== previous) run.snapshotAt = performance.now();
+        }
       } else if (data.phase === 'end') {
         capture.ended = true;
         run.candidates.delete(data.id);
@@ -295,6 +316,7 @@ export default defineContentScript({
           active = {
             requestId: message.requestId, port: connection, controller: new AbortController(),
             reply: new ReplyBuffer(), lastNetworkId: 0, candidates: new Map(),
+            stats: { requests: 0, early: 0, accepted: 0, snapshots: 0, texts: 0, sent: 0 },
           };
           void chat(active, message);
         }
