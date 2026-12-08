@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS route_pointers (
     prefix_hash TEXT NOT NULL,
     conversation_id TEXT NOT NULL UNIQUE REFERENCES conversations(conversation_id) ON DELETE CASCADE,
     previous_tool_call_ids_json TEXT NOT NULL DEFAULT '[]',
+    tool_refresh_json TEXT NOT NULL DEFAULT '',
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (profile_id, namespace_id, prefix_hash)
 );`
@@ -71,8 +72,18 @@ func initSchema(tx *sql.Tx) error {
 			return err
 		}
 	}
-	_, err := tx.Exec(schema)
-	return err
+	if _, err := tx.Exec(schema); err != nil {
+		return err
+	}
+	var hasToolRefresh bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('route_pointers') WHERE name = 'tool_refresh_json')`).Scan(&hasToolRefresh); err != nil {
+		return err
+	}
+	if !hasToolRefresh {
+		_, err := tx.Exec(`ALTER TABLE route_pointers ADD COLUMN tool_refresh_json TEXT NOT NULL DEFAULT ''`)
+		return err
+	}
+	return nil
 }
 
 func (d *DB) EnsureIdentity(browserKind string) (instanceID, profileID string, err error) {

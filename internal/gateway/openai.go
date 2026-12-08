@@ -19,6 +19,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
+
+	"github.com/CaelixOrbit/gemini-tab2api/internal/storage"
 )
 
 const (
@@ -185,12 +187,14 @@ type preparedPrompt struct {
 	toolTags     toolBlockTags
 	attachments  []attachment
 	logicalChars int
+	toolRefresh  storage.ToolRefresh
 }
 
 type chatHistory struct {
 	messagesXML  string
 	messageCount int
 	suffixOffset int
+	newChars     int
 	prefixHash   string
 	digest       hash.Hash
 	previousIDs  []string
@@ -244,7 +248,11 @@ func (req *chatRequest) history() (chatHistory, *apiError) {
 			if i > lastAssistant && msg.Role == "user" {
 				latest = &history.attachments
 			}
-			text, fault := msg.text(latest)
+			var chars *int
+			if lastAssistant >= 0 && i > lastAssistant {
+				chars = &history.newChars
+			}
+			text, fault := msg.text(latest, chars)
 			if fault != nil {
 				return chatHistory{}, fault
 			}
@@ -288,7 +296,7 @@ func (h chatHistory) replyHash(reply chatOutput) (string, error) {
 	return hex.EncodeToString(h.digest.Sum(nil)), nil
 }
 
-func (h chatHistory) prompt(resume bool, requestID string) (preparedPrompt, *apiError) {
+func (h chatHistory) prompt(resume bool, requestID string, previous storage.ToolRefresh) (preparedPrompt, *apiError) {
 	contextText := h.messagesXML
 	if resume {
 		contextText = "<messages>" + h.messagesXML[h.suffixOffset:]
@@ -299,11 +307,13 @@ func (h chatHistory) prompt(resume bool, requestID string) (preparedPrompt, *api
 	}
 	var functions, rules string
 	var tags toolBlockTags
+	var refresh storage.ToolRefresh
 	if h.tools != nil {
-		definitions, err := json.Marshal(h.tools.functions)
+		definitions, next, err := h.tools.promptDefinitions(previous, h.newChars)
 		if err != nil {
 			return preparedPrompt{}, invalidTools
 		}
+		refresh = next
 		functions = "\n\n<functions>" + xmlCdata(string(definitions)) + "</functions>"
 		tags = turnToolBlockTags(requestID)
 		rules = "\n\n" + h.tools.instructions(tags)
@@ -311,7 +321,7 @@ func (h chatHistory) prompt(resume bool, requestID string) (preparedPrompt, *api
 	contextText += functions
 	ruleChars := utf8.RuneCountInString(rules)
 	prepared := preparedPrompt{
-		tools: h.tools, toolTags: tags, attachments: h.attachments,
+		tools: h.tools, toolTags: tags, attachments: h.attachments, toolRefresh: refresh,
 		logicalChars: utf8.RuneCountInString(contextText) + ruleChars,
 	}
 	if prepared.logicalChars <= maxInlinePromptChars {
@@ -341,7 +351,7 @@ func (h chatHistory) prompt(resume bool, requestID string) (preparedPrompt, *api
 	return prepared, nil
 }
 
-func (msg chatMessage) text(attachments *[]attachment) (string, *apiError) {
+func (msg chatMessage) text(attachments *[]attachment, chars *int) (string, *apiError) {
 	if len(msg.Content) == 0 {
 		return "", invalidMessages
 	}
@@ -349,6 +359,9 @@ func (msg chatMessage) text(attachments *[]attachment) (string, *apiError) {
 	case '"':
 		var text string
 		if json.Unmarshal(msg.Content, &text) == nil {
+			if chars != nil {
+				*chars += utf8.RuneCountInString(text)
+			}
 			return text, nil
 		}
 	case '[':
@@ -371,6 +384,9 @@ func (msg chatMessage) text(attachments *[]attachment) (string, *apiError) {
 					return "", invalidMessages
 				}
 				text = append(text, *part.Text)
+				if chars != nil {
+					*chars += utf8.RuneCountInString(*part.Text)
+				}
 			case "image_url", "file", "input_file":
 				if attachments != nil && len(*attachments) >= maxAttachments {
 					return "", tooManyAttachments
@@ -487,13 +503,15 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	db, profileID := s.opts.DB, s.opts.ProfileID
+	var checkpoint storage.Checkpoint
 	targetURL := ""
 	diagnostic.phase, diagnostic.route = "checkpoint_lookup", "no_prefix"
 	if history.prefixHash != "" {
 		diagnostic.route = "storage_unavailable"
 	}
 	if db != nil && history.prefixHash != "" {
-		url, err := db.FindCheckpoint(ctx, profileID, namespace, history.prefixHash)
+		var err error
+		checkpoint, err = db.FindCheckpoint(ctx, profileID, namespace, history.prefixHash)
 		if err != nil {
 			diagnostic.route = "lookup_failed"
 			if ctx.Err() == nil {
@@ -502,10 +520,10 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		diagnostic.route = "checkpoint_miss"
-		if geminiConversationURL.MatchString(url) {
-			targetURL = url
+		if geminiConversationURL.MatchString(checkpoint.URL) {
+			targetURL = checkpoint.URL
 			diagnostic.route = "checkpoint_hit"
-		} else if url != "" {
+		} else if checkpoint.URL != "" {
 			diagnostic.route = "checkpoint_url_rejected"
 		}
 	}
@@ -531,8 +549,12 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	} else if targetURL != "" {
 		diagnostic.route = "fallback_full"
 	}
+	var previous storage.ToolRefresh
+	if resume && checkpoint.Model == model {
+		previous = checkpoint.ToolRefresh
+	}
 	diagnostic.phase = "pack"
-	prepared, fault := history.prompt(resume, run.id)
+	prepared, fault := history.prompt(resume, run.id, previous)
 	if fault != nil {
 		diagnostic.reject(w, fault)
 		return
@@ -588,12 +610,16 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	if db != nil {
 		reply.saveCheckpoint = func(ctx context.Context, url string, message chatOutput) *apiError {
+			refresh := prepared.toolRefresh
+			if refresh.CompactTurns > 0 && message.Content != nil {
+				refresh.Chars += utf8.RuneCountInString(*message.Content)
+			}
 			fullHash, err := history.replyHash(message)
 			if err != nil {
 				diagnostic.phase = "checkpoint_save"
 				return checkpointError.withDiagnostic("history_hash_failed")
 			}
-			if db.SaveCheckpoint(ctx, profileID, namespace, fullHash, url, model, effort) != nil {
+			if db.SaveCheckpoint(ctx, profileID, namespace, fullHash, url, model, effort, refresh) != nil {
 				diagnostic.phase = "checkpoint_save"
 				return checkpointError
 			}

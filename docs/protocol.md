@@ -132,7 +132,7 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 
 - **触发阈值**：完整的逻辑 Prompt 由 `<messages>`、启用时的 `<functions>` 和末尾的工具调用规则组成。用 `utf8.RuneCountInString` 统计 Unicode 字符，严格超过 `128,000` 才转换；等于或低于阈值时，提示词格式和附件行为不变。`usage` 仍按逻辑 Prompt 的字符数估算，工具定义只计一次。
 - **虚拟文件**：用一个 UTF-8 `text/plain` 附件保存完整的 `<messages>` 和启用时的 `<functions>`，不写入磁盘，也不把工具调用规则重复放进文件。文件名为 `gt2a_context_mN_hhhhhh.txt`：`N` 是请求中 `messages` 数组的长度，包含所有角色，不单独计内容块或工具调用，也不补零；`hhhhhh` 是实际文件内容的 SHA-256 前 3 字节的小写十六进制。与用户附件重名时按现有规则去重，输入框引用最终文件名。
-- **输入框内容**：以 ``The conversation history and available <functions> are provided in the attached file `gt2a_context_m5_a1b2c3.txt`. Read it carefully and respond to the latest turn.`` 起首，替换为实际文件名。启用工具时，在末尾保留带本轮实际开闭标签的工具调用规则和完整示例，与内联提示词使用同一规则；若在规则前重复 `<functions>` 会超过字符阈值，则只在附件中保留完整工具定义。无工具或 `tool_choice: "none"` 时不附加工具定义或调用规则。
+- **输入框内容**：以 ``The conversation history and available <functions> are provided in the attached file `gt2a_context_m5_a1b2c3.txt`. Read it carefully and respond to the latest turn.`` 起首，替换为实际文件名。启用工具时，在末尾保留带本轮实际开闭标签的工具调用规则和完整示例，与内联提示词使用同一规则；若在规则前重复 `<functions>` 会超过字符阈值，则只在附件中保留本轮选定版本的工具定义（完整版或简版）。无工具或 `tool_choice: "none"` 时不附加工具定义或调用规则。
 - **附件槽位**：保留本轮用户附件及原有顺序，虚拟文件追加在末尾。转换需要在 10 个附件槽位中保留 1 个，因此最多允许 9 个用户附件；没有空槽时返回 HTTP `400 invalid_attachment`。不转换时仍可带 10 个用户附件。转换不放宽 HTTP 请求体和 WS 任务各自的 64 MiB 限额。
 
 ### 4.3 客户端工具调用（`tool_calls`）编解码协议
@@ -140,7 +140,10 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 网页版 Gemini 不直接接收 OpenAI `tools` 参数。网关将对话和工具定义写入提示词，从模型的可见正文中解析工具调用；工具完全由客户端执行，网关和扩展不执行工具。
 
 1. **对话输入**：每轮请求（包括只有一条 `user` 消息的请求）都使用 `<messages>`，按原顺序放入 `system`、`developer`、`user`、`assistant`、`tool` 角色的 `<message role="…">`。正文置于 CDATA，文本 part 以换行拼接。`assistant` 的历史调用继续使用不带当轮标识的固定 `<gt2a_tool_calls>...</gt2a_tool_calls>` 块，放在同一条消息的正文之后，不写调用 ID；有调用且 `content` 为 `null` 或省略时，仅写调用块。历史参数按名称排序，JSON 字符串写成 `type="string"`，其他 JSON 值写成 `type="json"`。工具结果使用 `<message role="tool" call_id="…">`，其中 `call_id` 来自客户端的 `tool_call_id`。属性中的 `& < > " '` 使用 XML 实体；CDATA 中的字面 `]]>` 写作 `]]]]><![CDATA[>`。
-2. **工具清单与调用约束**：只接受名称合法且不重复的 `function` 工具。启用工具时，在 `</messages>` 后以 `<functions><![CDATA[...]]></functions>` 附上 JSON 数组，每项包含 `name`、`description`、`parameters`（缺省 `{}`），最后追加不包裹在 XML 里的调用规范。`tools: null` 视为未提供工具。未提供 `tool_choice` 或其值为 `null` 时，有工具默认为 `auto`，无工具默认为 `none`。`auto` 允许零个或多个调用，`required` 要求至少一次调用且必须提供工具；`parallel_tool_calls` 默认为 `true`，为 `false` 时一轮最多一个 `<call>`。指定函数时，只下发该函数并要求恰好调用一次。无工具或 `tool_choice: "none"` 时，提示词仅含 `<messages>`，也不解析回复中的工具块。不合法的工具清单或选择分别返回 HTTP `400 invalid_tools` 或 `400 invalid_tool_choice`。
+2. **工具清单与调用约束**：只接受名称合法且不重复的 `function` 工具。启用工具时，在 `</messages>` 后以 `<functions><![CDATA[...]]></functions>` 附上工具数组，完整版每项包含 `name`、`description`、`parameters`（缺省 `{}`），最后追加不包裹在 XML 里的调用规范。`tools: null` 视为未提供工具。未提供 `tool_choice` 或其值为 `null` 时，有工具默认为 `auto`，无工具默认为 `none`。`auto` 允许零个或多个调用，`required` 要求至少一次调用且必须提供工具；`parallel_tool_calls` 默认为 `true`，为 `false` 时一轮最多一个 `<call>`。指定函数时，只下发该函数并要求恰好调用一次。无工具或 `tool_choice: "none"` 时，不发工具清单或调用规则，也不解析回复中的工具块。不合法的工具清单或选择分别返回 HTTP `400 invalid_tools` 或 `400 invalid_tool_choice`。
+   - **简版格式**：只省略工具顶层 `description` 和 `parameters` 的标准 JSON Schema 节点上的 `description` 注解。`properties`、`$defs` 等字典中的名称不删，`required`、`enum`、`const`、`default`、`examples` 和未知扩展数据不递归修改，也不展开 `$ref`。每轮的调用规则、允许列表和校验仍使用完整定义。
+   - **发送与刷新**：首次、空白页、未确认续聊、缺少刷新状态、模型变化或完整有效工具列表变化时发完整版。指纹基于本轮 `tool_choice` 筛选后的完整定义（含说明），不参与路由匹配。仅在同一对话确认续聊、模型和指纹相同、连续成功的简版不足 8 轮且累计字符加本轮增量正文不超过 `30,000` 个 Unicode 字符时，才发简版。
+   - **计数与长文本**：成功简版将本轮增量消息正文（含工具结果）和可见回复计入累计，不计历史、附件占位、XML 或工具清单；单独提交的工具结果算一轮。完整版成功后计数清零，无工具的成功回复清空刷新状态，失败或取消不推进。4.2 的 `128,000` 字符阈值按本轮实际准备发送的内容计算，虚拟文本附件与输入框使用相同版本的工具清单。
 3. **输出格式**：启用工具时，网关取本轮请求 UUID 的首段（8 位小写十六进制），生成标签名 `gt2a_tool_calls_<id>`。实际开闭标签和完整示例随提示词给出，不得自行生成标识或沿用历史、别轮标签。只在可见正文中输出一个调用块，开闭标签各从行首独占一行，允许块前输出普通正文。不在思考内容中输出调用块，也不添加调用 ID 或 Markdown 围栏。不调用工具时直接正常回复。`type="string"` 的 CDATA 保留真实换行、引号和反斜杠，不做 JSON 转义；`type="json"` 的 CDATA 必须是合法 JSON 值。函数和参数应来自 `<functions>`。提示词只允许模型输出 `type="string"` 或 `type="json"`；网关解析时对 `type` 去除两端空白并转小写，`string`、`text`、空值和省略的 `type` 按纯文本处理，其余类型统一按 JSON 解析，解析失败直接返回 HTTP `502 invalid_tool_call`，不降级为字符串。
    ```text
    <gt2a_tool_calls_a1b2c3d4>
@@ -192,7 +195,7 @@ PRAGMA busy_timeout = 5000;
 | 表名 | 核心字段与索引说明 |
 | :--- | :--- |
 | `conversations` | `conversation_id` (PK), `profile_id`, `conversation_url`, `model`, `effort`, `state` (`ready`/`retired`), `created_at`, `updated_at`。建 `UNIQUE(profile_id, conversation_url)`。 |
-| `route_pointers` | `(profile_id, namespace_id, prefix_hash)` 联合主键，`conversation_id` (唯一 FK)，`updated_at`。`previous_tool_call_ids_json` 保留但当前不写入，续聊所需 ID 来自已经匹配的前缀。过期清理属于后续设计。 |
+| `route_pointers` | `(profile_id, namespace_id, prefix_hash)` 联合主键，`conversation_id` (唯一 FK)，`updated_at`。`tool_refresh_json` 随检查点记录完整工具定义指纹、连续简版轮数及累计字符数，不参与路由；旧记录缺少该状态时发完整版。`previous_tool_call_ids_json` 保留但当前不写入，续聊所需 ID 来自已经匹配的前缀。过期清理属于后续设计。 |
 | `request_log`（后续设计） | `request_id` (PK), `model`, `effort`, `stream`, `http_status`, `error_code`, `duration_ms`, `created_at`。仅存脱敏统计摘要供 GUI 面板查看，定期清理超过 `request_log_retention_days` 的记录。 |
 
 ### 5.3 静态配置文件（`config.json`）
