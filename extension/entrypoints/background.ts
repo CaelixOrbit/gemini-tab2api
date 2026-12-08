@@ -65,6 +65,7 @@ export default defineBackground(() => {
   let active: Chat | undefined;
   let quota: QuotaStatus | undefined;
   let quotaTabId: number | undefined;
+  let lastCompletionAt = 0;
   const quotaRequests = new Map<string, (quota?: QuotaStatus) => void>();
   let connection: Connection | undefined;
   let connecting = false;
@@ -162,7 +163,7 @@ export default defineBackground(() => {
     void publishStatus();
   }
 
-  async function preparePage(chat: Chat, tabId: number, url: string, fresh: boolean): Promise<Selection> {
+  async function preparePage(chat: Chat, tabId: number, url: string): Promise<Selection> {
     const unavailable: Selection = { access: 'unknown' };
     const tab = await browser.tabs.get(tabId);
     if (active !== chat || quota?.reached) return unavailable;
@@ -171,13 +172,12 @@ export default defineBackground(() => {
     const currentUrl = tab.pendingUrl ?? tab.url ?? '';
     if (!currentUrl.startsWith(GEMINI_PREFIX)) return unavailable;
 
-    const navigate = fresh || currentUrl !== url;
+    const navigate = currentUrl !== url;
     const previous = documents.get(tabId)?.documentId;
     const deadline = performance.now() + NAVIGATION_TIMEOUT;
     if (navigate) {
       try {
-        if (tab.url === url && !tab.pendingUrl) await browser.tabs.reload(tabId);
-        else await browser.tabs.update(tabId, { url });
+        await browser.tabs.update(tabId, { url });
       } catch {
         return unavailable;
       }
@@ -188,7 +188,18 @@ export default defineBackground(() => {
       if (page.access === 'login_required' || page.access === 'restricted') return page;
       const document = page.document;
       if (page.access === 'ready' && document?.ready && document.ready.url === url && document.ready.resumeConversations === true &&
-          (!navigate || document.documentId !== previous)) return page;
+          (!navigate || document.documentId !== previous)) {
+        if (navigate || Date.now() - lastCompletionAt < 5_000) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 2_000));
+          if (active !== chat) return unavailable;
+          const observed = await queryQuota(document, chat.requestId);
+          if (observed?.reached) {
+            rememberQuota(document.id, observed);
+            return unavailable;
+          }
+        }
+        return page;
+      }
       await new Promise<void>((resolve) => setTimeout(resolve, 150));
     }
     return unavailable;
@@ -228,12 +239,12 @@ export default defineBackground(() => {
           return fail(chat, quotaStreamError(requestId, observed));
         }
       }
-      let page = await preparePage(chat, tab.id, url, url === GEMINI_APP);
+      let page = await preparePage(chat, tab.id, url);
       if (active !== chat) return;
       if (quota?.reached) return fail(chat, quotaStreamError(requestId, quota));
       if (page.access === 'unknown' && url !== GEMINI_APP) {
         url = GEMINI_APP;
-        page = await preparePage(chat, tab.id, url, true);
+        page = await preparePage(chat, tab.id, url);
       }
       if (active !== chat) return;
       if (quota?.reached) return fail(chat, quotaStreamError(requestId, quota));
@@ -395,6 +406,7 @@ export default defineBackground(() => {
           rememberQuota(id, event.quota);
           transmit(active.connection, quota?.reached ? { ...event, quota } : event);
           active = undefined;
+          lastCompletionAt = Date.now();
           void publishStatus();
         }
       }
