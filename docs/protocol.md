@@ -303,5 +303,5 @@ stopped ──(启动登录/配置)──► login_visible ──(检测到 acce
 
 ### 7.3 终端诊断日志
 
-- 用网关生成的 `request_id` 关联排队、扩展任务和 `event=chat_end`；客户端自动重试会有新的 ID。终态记录路由结果、阶段、耗时和 `outcome`。错误写出前记录 `error_code`；`status` 表示逻辑 API 状态，`sse_started=true` 时 HTTP 状态可能已是 200，不能据此判定成功。
-- 扩展事件只记录握手结果、访问状态变化、断开和取消收敛等，不记每次心跳或流式增量。扩展错误只记录受控错误码；网关工具解析错误保留固定理由。不写入请求或回复正文、凭据、工具参数、附件信息明文或完整会话 URL；`request_log` 仍为后续设计。
+- 用网关生成的 `request_id` 关联排队、扩展任务和 `event=chat_end`；客户端自动重试会有新的 ID。终态记录路由结果、阶段、耗时和 `outcome`。错误写出前记录 `error_code`；`status` 表示逻辑 API 状态，`sse_started=true` 时 HTTP 状态可能已是 200，不能据此判定成功。`checkpoint` 区分 `not_attempted`（未进入保存或无回调）、`saved`、`skipped_no_url`（缺少精确 URL）和 `failed`。
+- 扩展事件只记录握手结果、访问状态变化、断开和取消收敛等，不记每次心跳或流式增量。扩展错误只记录受控错误码，已知码与固定消息完全匹配时附上固定诊断标签；网关工具解析错误保留固定理由。不写入请求或回复正文、凭据、工具参数、附件信息明文或完整会话 URL；`request_log` 仍为后续设计。

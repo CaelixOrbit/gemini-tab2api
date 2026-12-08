@@ -50,19 +50,20 @@ type tokenUsage struct {
 }
 
 type chatReply struct {
-	w              http.ResponseWriter
-	response       chatResponse
-	finishReason   string
-	stream         bool
-	includeUsage   bool
-	started        bool
-	promptTokens   int
-	replyChars     int
-	replyBytes     int
-	text           strings.Builder
-	parser         *toolCallParser
-	resumeURL      string
-	saveCheckpoint func(context.Context, string, chatOutput) *apiError
+	w                http.ResponseWriter
+	response         chatResponse
+	finishReason     string
+	stream           bool
+	includeUsage     bool
+	started          bool
+	promptTokens     int
+	replyChars       int
+	replyBytes       int
+	text             strings.Builder
+	parser           *toolCallParser
+	resumeURL        string
+	checkpointStatus string
+	saveCheckpoint   func(context.Context, string, chatOutput) *apiError
 }
 
 func (s *Server) relayChat(ctx context.Context, ext *extension, run *chatRun, reply *chatReply) (*apiError, bool) {
@@ -167,9 +168,14 @@ func (r *chatReply) finish(ctx context.Context, conversationURL string) *apiErro
 	if ctx.Err() != nil {
 		return nil
 	}
-	if r.saveCheckpoint != nil && geminiConversationURL.MatchString(conversationURL) {
-		if fault := r.saveCheckpoint(ctx, conversationURL, *message); fault != nil {
+	if r.saveCheckpoint != nil {
+		if !geminiConversationURL.MatchString(conversationURL) {
+			r.checkpointStatus = "skipped_no_url"
+		} else if fault := r.saveCheckpoint(ctx, conversationURL, *message); fault != nil {
+			r.checkpointStatus = "failed"
 			return fault
+		} else {
+			r.checkpointStatus = "saved"
 		}
 	}
 	if ctx.Err() != nil {
@@ -295,6 +301,7 @@ func (m extensionMessage) apiError() *apiError {
 	}
 	fault := newAPIError(status, code, message)
 	fault.external = true
+	fault.diagnosticReason = extensionLogReason(m.Code, m.Message)
 	if status == http.StatusTooManyRequests && m.RetryAfterSec > 0 {
 		fault.retryAfter = m.RetryAfterSec
 	}

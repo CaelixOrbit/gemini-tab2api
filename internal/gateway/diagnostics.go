@@ -26,11 +26,11 @@ func (d *chatDiagnostic) end(outcome, reason string, fault *apiError) {
 	code, source, status := "-", "-", 0
 	if fault != nil {
 		status = fault.status
+		reason = fault.diagnosticReason
 		if fault.external {
 			code, source = extensionLogCode(fault.Code), "extension"
 		} else {
 			code, source = fault.Code, "gateway"
-			reason = fault.diagnosticReason
 			if reason == "extension_cancelled" {
 				outcome = "cancelled"
 			}
@@ -44,11 +44,15 @@ func (d *chatDiagnostic) end(outcome, reason string, fault *apiError) {
 		reason = "-"
 	}
 	sseStarted, replyBytes := false, 0
+	checkpoint := "not_attempted"
 	if d.reply != nil {
 		sseStarted, replyBytes = d.reply.started, d.reply.replyBytes
+		if d.reply.checkpointStatus != "" {
+			checkpoint = d.reply.checkpointStatus
+		}
 	}
-	d.logger.Printf("gateway event=chat_end request_id=%s connection_id=%s outcome=%s phase=%s route=%s model=%s stream=%t sse_started=%t status=%d error_code=%s source=%s reason=%q queue_ms=%d prepare_ms=%d elapsed_ms=%d reply_bytes=%d",
-		d.requestID, d.connectionID, outcome, d.phase, d.route, d.model, d.stream, sseStarted, status, code, source, reason,
+	d.logger.Printf("gateway event=chat_end request_id=%s connection_id=%s outcome=%s phase=%s route=%s model=%s stream=%t sse_started=%t status=%d error_code=%s source=%s reason=%q checkpoint=%s queue_ms=%d prepare_ms=%d elapsed_ms=%d reply_bytes=%d",
+		d.requestID, d.connectionID, outcome, d.phase, d.route, d.model, d.stream, sseStarted, status, code, source, reason, checkpoint,
 		d.queueTime.Milliseconds(), d.prepareTime.Milliseconds(), time.Since(d.start).Milliseconds(), replyBytes)
 }
 
@@ -66,5 +70,20 @@ func extensionLogCode(code string) string {
 		return code
 	default:
 		return "extension_error"
+	}
+}
+
+func extensionLogReason(code, message string) string {
+	switch {
+	case code == "gemini_rpc_error" && message == "Gemini returned an unsuccessful response.":
+		return "upstream_http_failure"
+	case code == "gemini_rpc_error" && message == "The Gemini reply transport was interrupted.":
+		return "reply_transport_interrupted"
+	case code == "gemini_reply_timeout" && message == "The Gemini network response timed out.":
+		return "network_timeout"
+	case code == "gemini_reply_timeout" && message == "Gemini did not finish the reply in time.":
+		return "reply_wait_timeout"
+	default:
+		return ""
 	}
 }
