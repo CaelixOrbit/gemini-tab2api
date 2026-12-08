@@ -106,6 +106,7 @@ func run(ctx context.Context, dev bool, browserOverride string) error {
 	}
 
 	server := gateway.New(gateway.Options{
+		DB:              db,
 		Env:             e.Mode,
 		InstanceID:      instanceID,
 		ProfileID:       profileID,

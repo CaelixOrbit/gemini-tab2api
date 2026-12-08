@@ -162,22 +162,24 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 
 1. **联合定位键定义**：
    - **`profile_id`**：当前使用的受管浏览器 Profile 标识，确保账号级物理隔离。
-   - **`namespace_id`**：从请求提取的客户端会话命名空间（`X-Gt2a-Session-Id` 记为 `"sid:<val>"`，`prompt_cache_key` 记为 `"pc:<val>"`，未传任何 ID 时统一归一化为空字符串 `""`），使无状态客户端与带 ID 客户端走完全同一套查询逻辑。
-   - **`prefix_hash`**：本轮新增消息**之前**全部历史消息（含 `system` 设定、历史对话与工具调用/结果）序列化后的 64 位 SHA-256 哈希指纹。
+   - **`namespace_id`**：优先取非空 `X-Gt2a-Session-Id`，记为 `"sid:<val>"`；否则取非空 `prompt_cache_key`，记为 `"pc:<val>"`；都没有时为空串。
+   - **`prefix_hash`**：按顺序序列化消息所得的 SHA-256 十六进制指纹，包含角色、正文、原始附件内容和工具调用/结果。只在非空后缀之前的最后一条 `assistant` 消息边界查找，不能仅凭命名空间或当前活动页面续聊。`tools`、`tool_choice`、模型和思考档位均不入键，仅改变这些设置不触发新分支。
 
-2. **匹配、内存并发锁定与标签页池生命周期**：
-   - **命中空闲会话（增量续聊）**：查询 `(profile_id, namespace_id, prefix_hash)` 命中状态为 `ready` 且未被内存锁占用的对话记录时，直接路由至对应的 `conversation_url` 并**仅发送新增增量消息**（若本轮模型或思考档位与上次不同，在页面原地切换后发送）。
-   - **设置不参与定位**：`tools` 列表、`tool_choice`、模型和思考档位均不参与路由定位。仅修改这些设置不会触发自动新建会话。
-   - **分支并存与并发隔离**：主 Agent 与并发子 Agent（如共享同一 `prompt_cache_key` 的多个 `explore` 任务）因历史消息前缀不同，各自生成独立的 `prefix_hash`，天然隔离到不同网页标签页互不干扰；用户在客户端修改历史消息时亦自动开启新分支且**绝不关闭或销毁同命名空间下的旧标签页**。
-   - **目标 URL 忙碌自动分叉**：并发互斥锁由 Go 网关在内存中维护（`map[string]bool`），粒度绑定在具体的 `conversation_url` 上。同一命名空间下的不同分支可在 `max_concurrency` 配额内完全并行执行；若极短时间内多个请求命中完全相同的三元组且目标 `conversation_url` 正被占用，后到请求自动跳过复用并**新开一个空白对话标签页并发执行**（仅当客户端通过 `X-Gt2a-Session-Id` 显式要求严格单会话锁时才返回 HTTP `409`）。
-   - **可配置标签页池上限（LRU 淘汰与恢复）**：单 Profile 活跃浏览器标签页上限由 `config.json` 中的 `max_warm_tabs` 控制（默认 `8`，可在桌面 GUI 面板中随时调整并热生效）。当需要新开对话且活跃标签页达到上限时，按 LRU 策略自动关闭最久未活动的**空闲**标签页以释放内存；因 `conversation_url` 仍持久化在 SQLite 中（保留 `7` 天自动过期清理），后续若再次命中该分支，在池中重新导航打开该 URL 即可无缝恢复。
-   - **指针原子推进**：本轮请求成功完成后，在短事务内将 `(profile_id, namespace_id, new_full_hash)` 指向该 `conversation_url`（其中 `new_full_hash` 为包含本轮新发消息与模型回复的完整历史哈希）。
+2. **当前实现：单标签页续聊和检查点**：
+   - **先确认页面，再选择发送内容**：在现有单请求队列中，扩展选择一个受管 Gemini 标签页并在整个请求内绑定其 ID。前缀命中时确认该标签已打开指定的精确 URL；未命中或准备阶段无法确认命中页时，在同一标签上打开或重载空白 `/app`。登录或权限错误不当作续聊命中。若连空白页也无法确认，不发送任何提示词。
+   - **确认命中才发后缀**：命中且页面确认后，仅序列化发送边界后的消息；空白页发送全量。增量包含所有新增 `tool` 消息，可供模型按前一条已确认回复中工具调用 ID 的顺序关联结果。两种方式均保留本轮工具定义、约束、附件和 4.2 的长文本处理；文件名中的消息数仍取原请求总条数。
+   - **失效与推进**：续聊任务派发前删除该 URL 的旧检查点。流式与非流式都在可见正文和工具调用校验完成后，用客户端收到的规范 `assistant` 消息（包括工具调用 ID、参数和工具型回复的 `null` 正文）续算同一指纹。仅成功且取得精确 URL 时，在成功终帧前原子将 `(profile_id, namespace_id, new_full_hash)` 指向该 URL，并确保每个 URL 只保留当前检查点。新会话没有精确 URL 时仍返回回复，但不登记路由；续聊终态 URL 不一致、失败或取消时不登记。
 
 3. **当轮工具调用校验**：启用工具时，网关在向客户端输出 `tool_calls` 前，按 4.3 用本轮 `tools` 和 `tool_choice` 确定的允许列表校验模型本轮可见正文中的调用。若工具名不在允许列表内，拒绝工具块并报 `invalid_tool_call`，不将其作为 `tool_calls` 下发，也不推进成功路由指针。历史工具调用不受本轮允许列表约束；未启用工具时仍按 4.3，不解析回复中的工具块。
 
+4. **后续标签页池设计（当前未实现）**：
+   - **分支并存与并发隔离**：主 Agent 与并发子 Agent（如共享同一 `prompt_cache_key` 的多个 `explore` 任务）因历史消息前缀不同，各自生成独立的 `prefix_hash`，天然隔离到不同网页标签页互不干扰；用户在客户端修改历史消息时亦自动开启新分支且**绝不关闭或销毁同命名空间下的旧标签页**。
+   - **目标 URL 忙碌自动分叉**：并发互斥锁由 Go 网关在内存中维护（`map[string]bool`），粒度绑定在具体的 `conversation_url` 上。同一命名空间下的不同分支可在 `max_concurrency` 配额内完全并行执行；若极短时间内多个请求命中完全相同的三元组且目标 `conversation_url` 正被占用，后到请求自动跳过复用并**新开一个空白对话标签页并发执行**（仅当客户端通过 `X-Gt2a-Session-Id` 显式要求严格单会话锁时才返回 HTTP `409`）。
+   - **可配置标签页池上限（LRU 淘汰与恢复）**：单 Profile 活跃浏览器标签页上限由 `config.json` 中的 `max_warm_tabs` 控制（默认 `8`，可在桌面 GUI 面板中随时调整并热生效）。当需要新开对话且活跃标签页达到上限时，按 LRU 策略自动关闭最久未活动的**空闲**标签页以释放内存；因 `conversation_url` 仍持久化在 SQLite 中（保留 `7` 天自动过期清理），后续若再次命中该分支，在池中重新导航打开该 URL 即可无缝恢复。
+
 ### 5.2 SQLite 数据库结构（`state.sqlite3`）
 
-运行期并发锁定全收归 Go 内存管理，SQLite 仅保存轻量路由映射与摘要日志，初始化强制执行：
+当前由 Go 的单请求队列串行使用受管标签页，SQLite 仅保存路由、前缀指纹与必要元数据，不保存聊天原文。若检测到旧路由骨架，初始化事务将其重命名为 `route_pointers_legacy`，创建新的三元组表；不会把未经验证的旧指针用于派发。SQLite 连接配置：
 
 ```sql
 PRAGMA journal_mode = WAL;
@@ -185,13 +187,13 @@ PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 ```
 
-**事务规范**：所有数据库写入必须在短事务内完成，**严禁在持有数据库事务期间等待网络 I/O、WebSocket 响应或 UI 操作**。成功响应的路由指针必须在向客户端发送 HTTP 成功终帧**之前**提交。
+**事务规范**：所有数据库写入必须在短事务内完成，**严禁在持有数据库事务期间等待网络 I/O、WebSocket 响应或 UI 操作**。成功回复有可登记的精确 URL 时，在向客户端发送 HTTP 成功终帧**之前**提交新检查点。
 
 | 表名 | 核心字段与索引说明 |
 | :--- | :--- |
 | `conversations` | `conversation_id` (PK), `profile_id`, `conversation_url`, `model`, `effort`, `state` (`ready`/`retired`), `created_at`, `updated_at`。建 `UNIQUE(profile_id, conversation_url)`。 |
-| `route_pointers` | `(profile_id, namespace_id, prefix_hash)` 联合主键，`conversation_id` (FK), `previous_tool_call_ids_json`, `updated_at`。仅存哈希指纹与 URL 映射，不存聊天原文，启动/空闲时自动清理超过 `7` 天的过期记录。 |
-| `request_log` | `request_id` (PK), `model`, `effort`, `stream`, `http_status`, `error_code`, `duration_ms`, `created_at`。仅存脱敏统计摘要供 GUI 面板查看，定期清理超过 `request_log_retention_days` 的记录。 |
+| `route_pointers` | `(profile_id, namespace_id, prefix_hash)` 联合主键，`conversation_id` (唯一 FK)，`updated_at`。`previous_tool_call_ids_json` 保留但当前不写入，续聊所需 ID 来自已经匹配的前缀。过期清理属于后续设计。 |
+| `request_log`（后续设计） | `request_id` (PK), `model`, `effort`, `stream`, `http_status`, `error_code`, `duration_ms`, `created_at`。仅存脱敏统计摘要供 GUI 面板查看，定期清理超过 `request_log_retention_days` 的记录。 |
 
 ### 5.3 静态配置文件（`config.json`）
 
@@ -224,31 +226,36 @@ PRAGMA busy_timeout = 5000;
 
 - **传输规范**：单条完整的 WebSocket Text Frame 对应一个 UTF-8 JSON 对象（不支持二进制帧与批量数组）。每环境同一时刻仅允许一个活跃的 Profile 连接；若同 Profile 重连，先使旧 `connectionId` 失效并终止其未完成请求，再接纳新连接。
 - **心跳保活**：网关每 `20 s` 发送带递增正整数 `nonce` 的 `gw:ping`，SW 必须回复相同 `nonce` 的 `ext:pong`；超过 `60 s` 未收到匹配 `pong` 则主动断开并触发指数退避重连（`1 s` 起步，最大 `60 s`，带随机抖动）。
-- **终态唯一性**：基于本机 TCP/WebSocket 原生有序传输，每个 `requestId` 下的流式增量结束后，必须以 `ext:stream_done`、`ext:stream_error` 或 `ext:request_cancelled` 之一作为唯一终态收尾。
+- **续聊能力**：`ext:hello` 声明 `resumeConversations`，由 `gw:hello_ack` 确认。未声明能力的旧扩展不会收到准备或聊天任务；聊天请求返回 `503 extension_upgrade_required`，提示重载扩展并刷新受管 Gemini 页。
+- **单标签页准备**：`gw:prepare_chat` 请求已匹配的精确会话 URL，未命中时省略 URL。扩展在同一标签上确认目标文档；找不到目标或短时导航不能确认时，准备空白 `/app` 并以该 URL 回复 `ext:chat_ready`。网关据此选择全量或后缀，并只发一次带同一确认 URL 的 `gw:chat_request`。扩展派发前核对已绑定的标签页和文档，内容脚本在点击前再核对 URL。任务发出后如果确认失效，则终止请求，不换页重发。
+- **终态唯一性**：`ext:chat_ready` 不是终态。准备失败可以直接返回 `ext:stream_error` 或 `ext:request_cancelled`；流式增量最终以 `ext:stream_done`、`ext:stream_error` 或 `ext:request_cancelled` 之一收尾。续聊成功必须报告与准备时相同的精确 URL。
 
 | 方向 / 消息 `type` | 载荷字段定义（`?` 表示可选省略） |
 | :--- | :--- |
-| **E→G `ext:hello`** | `protocol: 1`, `env: "prod" \| "dev"`, `instanceId: string`, `profileId: string`, `pairingKey: string`, `capabilities: string[]`（`resumeConversations`, `inlineAttachments`, `reasoningDeltas`） |
-| **G→E `gw:hello_ack`** | `connectionId: string`, `capabilities: string[]`（双方交集）, `limits: { maxConcurrency, maxQueued, maxWarmTabs, maxChatBytes, maxReplyBytes, queueTimeoutMs, runTimeoutMs }` |
-| **G→E `gw:get_status`** | 无额外字段（请求主动上报一次标签页池状态） |
-| **E→G `ext:status`** | `access: "unknown" \| "ready" \| "login_required" \| "restricted"`, `availableModels?: string[]`, `tabs: { id: number, state: "opening" \| "idle" \| "leased" \| "releasing" \| "quarantined", conversationUrl?: string }[]` |
+| **E→G `ext:hello`** | `protocol: 1`, `env: "prod" \| "dev"`, `instanceId: string`, `profileId: string`, `pairingKey: string`, `capabilities: string[]`（`singleTabText`, `resumeConversations`） |
+| **G→E `gw:hello_ack`** | `connectionId: string`, `capabilities: string[]`（确认支持的能力）, `limits: { maxConcurrency, maxQueued, maxWarmTabs, maxChatBytes, maxReplyBytes, queueTimeoutMs, runTimeoutMs }` |
+| **G→E `gw:get_status`** | 无额外字段（主动查询当前标签页状态） |
+| **E→G `ext:status`** | `access: "unknown" \| "ready" \| "login_required" \| "restricted"`, `availableModels?: string[]`, `tabs: { id: number, state: "opening" \| "idle" \| "leased", conversationUrl?: string }[]`（当前最多一项） |
 | **G→E `gw:ping` / E→G `ext:pong`** | `nonce: number` |
-| **G→E `gw:chat_request`** | `requestId: string`, `model: string`, `reasoningEffort: string`, `prompt: string`, `attachments?: { filename, mediaType, base64 }[]`, `conversationUrl?: string` |
-| **G→E `gw:abort_request`** | `requestId: string`（幂等取消指令） |
-| **E→G `ext:stream_delta`** | `requestId: string`, `channel: "thinking" \| "text"`, `delta: string`, `conversationUrl?: string` |
-| **E→G `ext:stream_done`** | `requestId: string`, `source: "network"`, `conversationUrl?: string`, `metadata?: { chat_id?, response_id?, choice_id? }` |
+| **G→E `gw:prepare_chat`** | `requestId: string`, `conversationUrl?: string`（可省略或为已匹配的精确会话 URL） |
+| **E→G `ext:chat_ready`** | `requestId: string`, `conversationUrl: string`（确认的精确会话 URL 或 `https://gemini.google.com/app`） |
+| **G→E `gw:chat_request`** | `requestId: string`, `model: string`, `reasoningEffort: string`, `prompt: string`, `attachments?: { filename, mime_type, base64 }[]`, `conversationUrl: string`（同准备确认） |
+| **G→E `gw:abort_request`** | `requestId: string`（取消准备或执行） |
+| **E→G `ext:stream_delta`** | `requestId: string`, `channel: "text"`, `delta: string` |
+| **E→G `ext:stream_done`** | `requestId: string`, `source: "network"`, `conversationUrl?: string`（无有效 URL 的新会话可省略） |
 | **E→G `ext:stream_error`** | `requestId: string`, `code: string`, `message: string`, `httpStatus?: number`, `retryAfterSec?: number` |
 | **E→G `ext:request_cancelled`** | `requestId: string`（响应 `gw:abort_request` 的唯一取消终态） |
 
 ### 6.2 扩展内部三层通信（SW ↔ Content ↔ MAIN）
 
-- **SW ↔ Content Script**：使用长连接顶层 Port（`chrome.runtime.connect({ name: "gemini-tab2api-tab" })`），通过 `port.sender.{tab.id, frameId, documentId, url}` 校验顶层文档身份，杜绝跨 iframe 或非受管标签页伪造消息。消息包含 `tab:ready`、`run_chat`、`abort_chat` 与 `tab:event`。
+- **SW ↔ Content Script**：使用长连接顶层 Port（`chrome.runtime.connect({ name: "gemini-tab2api-tab" })`），通过 `port.sender.{tab.id, frameId, documentId, url}` 识别顶层文档。`tab:ready` 上报当前 URL 及 `resumeConversations: true`；`run_chat` 针对准备时绑定的文档并携带确认 URL，`abort_chat` 和 `tab:event` 沿用同一 `requestId`。
 - **MAIN Hook ↔ Content Script**：使用 `window.postMessage` 通信并严格校验 `event.source === window` 与 `event.origin === location.origin`，事件格式为 `{ source: "__GEMINI_TAB2API_NET__", id, endpoint: "process_session" | "stream_generate", transport: "fetch" | "xhr", phase: "request" | "chunk" | "snapshot" | "end", ... }`。
 
 ### 6.3 并发队列、背压与取消收敛
 
-- **单入口背压**：Go 网关作为唯一的请求准入与等待队列（FIFO，默认最大并发 `6`、最大排队 `6`）。在解码或序列化内联 Base64 附件前先预留并发名额与全局内存预算（默认工作集上限 `256 MiB`），超限立即返回 `429 bridge_busy` 或 `413`。
-- **取消收敛路径**：当 OpenAI 客户端断开（`context.Done()`）时，网关立即取消排队或附件编码任务；若请求已在扩展中执行，则发送一次 `gw:abort_request` 并将内存租约标记为 `cancelling`，保留槽位占用直至扩展返回 `ext:request_cancelled` 或超过 `5 s` 宽限期后将该 Tab 隔离回收，绝不让未收敛的页面污染后续请求。
+- **单入口背压**：现有 Go 队列一次处理一个请求，最多排队 `6` 个请求；队列满或等待超时返回 `429 bridge_busy`。不为会话续聊额外创建标签页、并发锁或调度池。
+- **取消收敛**：扩展每次准备导航最多等待约 `8 s`，网关等待准备确认最多 `20 s`（不含 WS 写入）。取消或准备超时后，网关用同一 `requestId` 发送 `gw:abort_request`。准备中取消会释放待发送任务，已经发给内容脚本的任务沿用 `abort_chat`；等到终态或超过 `5 s` 宽限期后才释放队列槽位，超时则断开该扩展连接。
+- **后续设计**：多标签页并发和全局工作集预算仍保留为后续能力，不由本协议的单标签页流程启用。
 
 ### 6.4 受管浏览器窗口状态机与无缝后台切换
 

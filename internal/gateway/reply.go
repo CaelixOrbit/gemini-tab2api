@@ -50,16 +50,18 @@ type tokenUsage struct {
 }
 
 type chatReply struct {
-	w            http.ResponseWriter
-	response     chatResponse
-	stream       bool
-	includeUsage bool
-	started      bool
-	promptTokens int
-	replyChars   int
-	replyBytes   int
-	text         strings.Builder
-	parser       *toolCallParser
+	w              http.ResponseWriter
+	response       chatResponse
+	stream         bool
+	includeUsage   bool
+	started        bool
+	promptTokens   int
+	replyChars     int
+	replyBytes     int
+	text           strings.Builder
+	parser         *toolCallParser
+	resumeURL      string
+	saveCheckpoint func(context.Context, string, chatOutput) *apiError
 }
 
 func (s *Server) relayChat(ctx context.Context, ext *extension, run *chatRun, reply *chatReply) (*apiError, bool) {
@@ -71,7 +73,7 @@ func (s *Server) relayChat(ctx context.Context, ext *extension, run *chatRun, re
 			return nil, true
 		case <-timer.C:
 			if run.finished() {
-				return reply.complete(run), false
+				return reply.complete(ctx, run), false
 			}
 			if ext.ctx.Err() != nil {
 				return extensionDisconnected, false
@@ -82,10 +84,10 @@ func (s *Server) relayChat(ctx context.Context, ext *extension, run *chatRun, re
 				return fault, true
 			}
 		case <-run.done:
-			return reply.complete(run), false
+			return reply.complete(ctx, run), false
 		case <-ext.ctx.Done():
 			if run.finished() {
-				return reply.complete(run), false
+				return reply.complete(ctx, run), false
 			}
 			return extensionDisconnected, false
 		}
@@ -109,14 +111,14 @@ func (r *chatReply) writeContent(text string) bool {
 		return true
 	}
 	r.replyChars += utf8.RuneCountInString(text)
-	if !r.stream {
-		r.text.WriteString(text)
-		return true
-	}
-	return r.beginStream() == nil && r.writeChunk(chatChoice{Delta: &chatDelta{Content: text}}) == nil
+	r.text.WriteString(text)
+	return !r.stream || (r.beginStream() == nil && r.writeChunk(chatChoice{Delta: &chatDelta{Content: text}}) == nil)
 }
 
-func (r *chatReply) complete(run *chatRun) *apiError {
+func (r *chatReply) complete(ctx context.Context, run *chatRun) *apiError {
+	if ctx.Err() != nil {
+		return nil
+	}
 	for len(run.deltas) > 0 {
 		if fault, ok := r.add(<-run.deltas); !ok {
 			return fault
@@ -127,11 +129,17 @@ func (r *chatReply) complete(run *chatRun) *apiError {
 		return run.result.apiError()
 	case "ext:request_cancelled":
 		return newAPIError(http.StatusServiceUnavailable, "gemini_tab_unavailable", "The extension cancelled the request.")
+	case "ext:stream_done":
+		if r.resumeURL != "" && run.result.ConversationURL != r.resumeURL {
+			return newAPIError(http.StatusServiceUnavailable, "gemini_conversation_changed", "Gemini completed the reply outside the confirmed conversation.")
+		}
+		return r.finish(ctx, run.result.ConversationURL)
+	default:
+		return extensionDisconnected
 	}
-	return r.finish()
 }
 
-func (r *chatReply) finish() *apiError {
+func (r *chatReply) finish(ctx context.Context, conversationURL string) *apiError {
 	var calls []toolCall
 	if r.parser != nil {
 		text, fault := r.parser.finish()
@@ -151,11 +159,22 @@ func (r *chatReply) finish() *apiError {
 	if len(calls) > 0 {
 		reason = "tool_calls"
 	}
-	if !r.stream {
-		message := &chatOutput{Role: "assistant", ToolCalls: calls}
-		if text := r.text.String(); text != "" || len(calls) == 0 {
-			message.Content = &text
+	message := &chatOutput{Role: "assistant", ToolCalls: calls}
+	if text := r.text.String(); text != "" || len(calls) == 0 {
+		message.Content = &text
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	if r.saveCheckpoint != nil && geminiConversationURL.MatchString(conversationURL) {
+		if fault := r.saveCheckpoint(ctx, conversationURL, *message); fault != nil {
+			return fault
 		}
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	if !r.stream {
 		r.response.Object = "chat.completion"
 		r.response.Choices = []chatChoice{{Message: message, FinishReason: &reason}}
 		r.response.Usage = usage

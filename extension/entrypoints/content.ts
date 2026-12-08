@@ -3,7 +3,8 @@ import * as dom from '../lib/gemini-dom';
 import { isReplyText } from '../lib/process-session';
 import { ReplyBuffer } from '../lib/reply-buffer';
 import {
-  isGeminiApp, isSuccess, NET_SOURCE, TAB_PORT, type FromTab, type NetMessage, type RunChat, type Terminal, type ToTab, type Transport,
+  GEMINI_APP, GEMINI_CONVERSATION, isGeminiApp, isSuccess, NET_SOURCE, TAB_PORT,
+  type FromTab, type NetMessage, type RunChat, type Terminal, type ToTab, type Transport,
 } from '../lib/protocol';
 
 type Port = Browser.runtime.Port;
@@ -37,19 +38,21 @@ function transportError({ reason, httpStatus }: Extract<NetMessage, { phase: 'en
   return new dom.GeminiError('gemini_rpc_error', 'The Gemini reply transport was interrupted.', 502);
 }
 
-function requireAppPage() {
-  if (!isGeminiApp(location.href)) {
-    throw new dom.GeminiError('gemini_tab_unavailable', 'The active tab is not a Gemini app page.', 503);
+function requireAppPage(expected: string) {
+  if (dom.hasLoginPrompt()) throw dom.loginError();
+  if (!isGeminiApp(expected) || location.href !== expected) {
+    throw new dom.GeminiError('gemini_conversation_changed', 'The Gemini page no longer matches the prepared conversation.', 503);
   }
 }
 
-async function waitForReply(run: Run, deadline: number): Promise<void> {
+async function waitForReply(run: Run, deadline: number, conversationUrl?: string): Promise<void> {
   const signal = run.controller.signal;
   let sawStop = false;
   let idleSince: number | undefined;
   while (performance.now() < deadline) {
     signal.throwIfAborted();
-    if (dom.hasLoginPrompt()) throw dom.loginError();
+    if (conversationUrl !== undefined) requireAppPage(conversationUrl);
+    else if (dom.hasLoginPrompt()) throw dom.loginError();
     const now = performance.now();
     const generating = dom.isGenerating();
     if (run.failure && (run.capture || (!generating && now - run.failure.at >= UNCONFIRMED_FAILURE_GRACE))) {
@@ -110,7 +113,7 @@ export default defineContentScript({
         probe?.controller.abort();
       }
       const message = {
-        type: 'tab:ready', url: location.href, loggedIn,
+        type: 'tab:ready', url: location.href, loggedIn, resumeConversations: true,
         ...(loginRequired ? { loginRequired } : {}),
         ...(availableModels !== undefined ? { availableModels } : {}),
       } as const;
@@ -157,16 +160,22 @@ export default defineContentScript({
           probed = availableModels !== undefined;
         }
         signal.throwIfAborted();
-        requireAppPage();
+        requireAppPage(request.conversationUrl);
         await dom.submit(request.prompt, request.model, request.reasoningEffort, signal, () => {
-          requireAppPage();
+          requireAppPage(request.conversationUrl);
           run.submittedAt = performance.now();
           if (attachments.length) deadline = run.submittedAt + REPLY_TIMEOUT;
         }, attachments);
-        await waitForReply(run, deadline);
+        const resumeUrl = request.conversationUrl === GEMINI_APP ? undefined : request.conversationUrl;
+        await waitForReply(run, deadline, resumeUrl);
         signal.throwIfAborted();
+        if (resumeUrl !== undefined) requireAppPage(resumeUrl);
         delta(run, run.reply.flush());
-        terminal = { type: 'ext:stream_done', requestId, source: 'network', conversationUrl: location.href };
+        const url = location.href;
+        terminal = {
+          type: 'ext:stream_done', requestId, source: 'network',
+          ...(GEMINI_CONVERSATION.test(url) ? { conversationUrl: url } : {}),
+        };
       } catch (error) {
         if (signal.aborted) terminal = { type: 'ext:request_cancelled', requestId };
         else {

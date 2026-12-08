@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/CaelixOrbit/gemini-tab2api/internal/storage"
 )
 
 const (
@@ -20,6 +22,7 @@ const (
 )
 
 type Options struct {
+	DB              *storage.DB
 	Env             string
 	InstanceID      string
 	ProfileID       string
@@ -165,6 +168,10 @@ func (s *Server) acquire(ctx context.Context) (*extension, *chatRun, *apiError) 
 	if ext == nil {
 		s.mu.Unlock()
 		return nil, nil, newAPIError(http.StatusServiceUnavailable, "extension_unavailable", "The Gemini extension is not connected.")
+	}
+	if !ext.resumeConversations {
+		s.mu.Unlock()
+		return nil, nil, newAPIError(http.StatusServiceUnavailable, "extension_upgrade_required", "Reload the Gemini extension and refresh the managed Gemini tab to enable conversation routing.")
 	}
 	if fault := accessError(ext.access); fault != nil {
 		s.mu.Unlock()

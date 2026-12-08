@@ -1,8 +1,10 @@
 export const NET_SOURCE = '__GEMINI_TAB2API_NET__';
 export const TAB_PORT = 'gemini-tab2api-tab';
 export const GEMINI_PREFIX = 'https://gemini.google.com/';
+export const GEMINI_APP = `${GEMINI_PREFIX}app`;
 export const GEMINI_CONVERSATION = /^https:\/\/gemini\.google\.com\/app\/[a-zA-Z\d_-]+$/;
-export const isGeminiApp = (url = '') => url === `${GEMINI_PREFIX}app` || GEMINI_CONVERSATION.test(url);
+export const RESUME_CONVERSATIONS = 'resumeConversations';
+export const isGeminiApp = (url = '') => url === GEMINI_APP || GEMINI_CONVERSATION.test(url);
 
 export type Transport = 'fetch' | 'xhr';
 export type EndReason = 'load' | 'abort' | 'timeout' | 'error';
@@ -26,6 +28,7 @@ export type RunChat = {
   reasoningEffort: string;
   prompt: string;
   attachments?: Attachment[];
+  conversationUrl: string;
 };
 export type ToTab = RunChat | { type: 'abort_chat'; requestId: string };
 
@@ -37,13 +40,14 @@ export type StreamError = {
   httpStatus: number;
 };
 export type Terminal = StreamError
-  | { type: 'ext:stream_done'; requestId: string; source: 'network'; conversationUrl: string }
+  | { type: 'ext:stream_done'; requestId: string; source: 'network'; conversationUrl?: string }
   | { type: 'ext:request_cancelled'; requestId: string };
 export type TabEvent = Terminal
   | { type: 'ext:stream_delta'; requestId: string; channel: 'text'; delta: string };
 export type TabReady = {
   type: 'tab:ready';
   url: string;
+  resumeConversations: true;
   loggedIn: boolean;
   loginRequired?: boolean;
   availableModels?: string[];

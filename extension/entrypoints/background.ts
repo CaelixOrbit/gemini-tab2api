@@ -1,6 +1,7 @@
 import type { Browser, PublicPath } from 'wxt/browser';
 import {
-  GEMINI_CONVERSATION, GEMINI_PREFIX, isGeminiApp, TAB_PORT, type Attachment, type FromTab, type StreamError, type TabReady, type ToTab,
+  GEMINI_APP, GEMINI_CONVERSATION, GEMINI_PREFIX, isGeminiApp, RESUME_CONVERSATIONS, TAB_PORT,
+  type FromTab, type RunChat, type StreamError, type TabReady, type ToTab,
 } from '../lib/protocol';
 
 type Bootstrap = {
@@ -12,19 +13,21 @@ type Bootstrap = {
   pairingKey: string;
 };
 type GatewayMessage =
-  | { type: 'gw:hello_ack' }
+  | { type: 'gw:hello_ack'; capabilities?: string[] }
   | { type: 'gw:ping'; nonce: number }
   | { type: 'gw:get_status' }
   | { type: 'gw:abort_request'; requestId: string }
-  | { type: 'gw:chat_request'; requestId: string; model: string; reasoningEffort: string; prompt: string; attachments?: Attachment[] };
+  | { type: 'gw:prepare_chat'; requestId: string; conversationUrl?: string }
+  | ({ type: 'gw:chat_request' } & Omit<RunChat, 'type'>);
 type Port = Browser.runtime.Port;
 type Access = 'unknown' | 'ready' | 'login_required' | 'restricted';
-type TabDocument = { id: number; port: Port; ready?: TabReady };
+type TabDocument = { id: number; documentId: string; port: Port; ready?: TabReady };
 type Selection = { access: Access; tab?: Browser.tabs.Tab; document?: TabDocument };
-type Connection = { socket: WebSocket; acknowledged: boolean; lastStatus?: string };
-type Chat = { requestId: string; connection: Connection; document?: TabDocument };
+type Connection = { socket: WebSocket; acknowledged: boolean; resumeConversations: boolean; lastStatus?: string };
+type Chat = { requestId: string; connection: Connection; document?: TabDocument; conversationUrl?: string; running?: boolean };
 
 const CONNECT_ALARM = 'gemini-tab2api-connect';
+const NAVIGATION_TIMEOUT = 8_000;
 
 function blockedAccess(url: string): 'login_required' | 'restricted' | undefined {
   if (url.startsWith('https://accounts.google.com/')) return 'login_required';
@@ -65,19 +68,23 @@ export default defineBackground(() => {
   let retryMs = 1_000;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
-  async function selectTab(): Promise<Selection> {
-    const [tab] = await browser.tabs.query({ active: true, lastFocusedWindow: true });
+  function inspectTab(tab?: Browser.tabs.Tab): Selection {
     if (tab?.id === undefined) return { access: 'unknown' };
     const url = tab.pendingUrl ?? tab.url ?? '';
     const blocked = blockedAccess(url);
     if (blocked) return { access: blocked, tab };
     if (!isGeminiApp(url)) return { access: 'unknown' };
 
-    const document = tab.pendingUrl || tab.status === 'loading' ? undefined : documents.get(tab.id);
+    const document = tab.pendingUrl || tab.status !== 'complete' ? undefined : documents.get(tab.id);
     const ready = document?.ready;
-    if (!ready || !isGeminiApp(ready.url)) return { access: 'unknown', tab };
+    if (!ready || ready.url !== url) return { access: 'unknown', tab };
     const access = ready.loggedIn ? 'ready' : ready.loginRequired ? 'login_required' : 'unknown';
     return { access, tab, document };
+  }
+
+  async function selectTab(): Promise<Selection> {
+    const [tab] = await browser.tabs.query({ active: true, lastFocusedWindow: true });
+    return inspectTab(tab);
   }
 
   async function publishStatus(force = false): Promise<void> {
@@ -107,25 +114,94 @@ export default defineBackground(() => {
     void publishStatus();
   }
 
-  async function dispatch(current: Connection, request: Extract<GatewayMessage, { type: 'gw:chat_request' }>) {
-    const { requestId, model, reasoningEffort, prompt, attachments } = request;
+  async function preparePage(chat: Chat, tabId: number, url: string, fresh: boolean): Promise<Selection> {
+    const unavailable: Selection = { access: 'unknown' };
+    const tab = await browser.tabs.get(tabId);
+    if (active !== chat) return unavailable;
+    const initial = inspectTab(tab);
+    if (initial.access === 'login_required' || initial.access === 'restricted') return initial;
+    const currentUrl = tab.pendingUrl ?? tab.url ?? '';
+    if (!currentUrl.startsWith(GEMINI_PREFIX)) return unavailable;
+
+    const navigate = fresh || currentUrl !== url;
+    const previous = documents.get(tabId)?.documentId;
+    const deadline = performance.now() + NAVIGATION_TIMEOUT;
+    if (navigate) {
+      try {
+        if (tab.url === url && !tab.pendingUrl) await browser.tabs.reload(tabId);
+        else await browser.tabs.update(tabId, { url });
+      } catch {
+        return unavailable;
+      }
+    }
+    while (active === chat && performance.now() < deadline) {
+      const page = inspectTab(await browser.tabs.get(tabId));
+      if (active !== chat) return unavailable;
+      if (page.access === 'login_required' || page.access === 'restricted') return page;
+      const document = page.document;
+      if (page.access === 'ready' && document?.ready && document.ready.url === url && document.ready.resumeConversations === true &&
+          (!navigate || document.documentId !== previous)) return page;
+      await new Promise<void>((resolve) => setTimeout(resolve, 150));
+    }
+    return unavailable;
+  }
+
+  async function prepare(current: Connection, request: Extract<GatewayMessage, { type: 'gw:prepare_chat' }>) {
+    const { requestId } = request;
     if (active) {
       if (active.requestId !== requestId) transmit(current, {
         type: 'ext:stream_error', requestId, code: 'bridge_busy', message: 'The Gemini tab is busy.', httpStatus: 429,
       });
       return;
     }
+    let url = request.conversationUrl ?? GEMINI_APP;
+    if (!current.resumeConversations || !isGeminiApp(url)) {
+      transmit(current, accessError(requestId, 'unknown'));
+      return;
+    }
     const chat: Chat = { requestId, connection: current };
     active = chat;
     try {
-      const { access, document } = await selectTab();
+      const { access, tab } = await selectTab();
       if (active !== chat) return;
-      if (access !== 'ready' || !document) return fail(chat, accessError(requestId, access));
-      chat.document = document;
-      if (!toTab(document.port, { type: 'run_chat', requestId, model, reasoningEffort, prompt, attachments })) {
-        return fail(chat, accessError(requestId, 'unknown'));
+      if (tab?.id === undefined || access === 'login_required' || access === 'restricted') {
+        return fail(chat, accessError(requestId, access));
       }
+      let page = await preparePage(chat, tab.id, url, url === GEMINI_APP);
+      if (active !== chat) return;
+      if (page.access === 'unknown' && url !== GEMINI_APP) {
+        url = GEMINI_APP;
+        page = await preparePage(chat, tab.id, url, true);
+      }
+      if (active !== chat) return;
+      if (page.access !== 'ready' || !page.document) return fail(chat, accessError(requestId, page.access));
+      chat.document = page.document;
+      chat.conversationUrl = url;
+      transmit(current, { type: 'ext:chat_ready', requestId, conversationUrl: url });
       void publishStatus();
+    } catch {
+      fail(chat, accessError(requestId, 'unknown'));
+    }
+  }
+
+  async function dispatch(current: Connection, request: Extract<GatewayMessage, { type: 'gw:chat_request' }>) {
+    const { requestId, conversationUrl } = request;
+    const chat = active;
+    if (!chat || chat.connection !== current || chat.requestId !== requestId) {
+      transmit(current, accessError(requestId, 'unknown'));
+      return;
+    }
+    if (chat.running) return;
+    const document = chat.document;
+    if (!document || conversationUrl !== chat.conversationUrl) return fail(chat, accessError(requestId, 'unknown'));
+    try {
+      const page = inspectTab(await browser.tabs.get(document.id));
+      if (active !== chat || chat.running) return;
+      if (page.access !== 'ready' || page.document !== document || document.ready?.url !== conversationUrl) {
+        return fail(chat, accessError(requestId, page.access));
+      }
+      chat.running = true;
+      if (!toTab(document.port, { ...request, type: 'run_chat' })) fail(chat, accessError(requestId, 'unknown'));
     } catch {
       fail(chat, accessError(requestId, 'unknown'));
     }
@@ -134,7 +210,7 @@ export default defineBackground(() => {
   function abort(requestId: string) {
     const chat = active;
     if (chat?.requestId !== requestId) return;
-    if (chat.document && toTab(chat.document.port, { type: 'abort_chat', requestId })) return;
+    if (chat.running && chat.document && toTab(chat.document.port, { type: 'abort_chat', requestId })) return;
     active = undefined;
     transmit(chat.connection, { type: 'ext:request_cancelled', requestId });
     void publishStatus();
@@ -161,13 +237,13 @@ export default defineBackground(() => {
         throw new Error('Unsupported bridge bootstrap.');
       }
       const socket = new WebSocket(url);
-      const current: Connection = { socket, acknowledged: false };
+      const current: Connection = { socket, acknowledged: false, resumeConversations: false };
       connection = current;
       const helloTimeout = setTimeout(() => socket.close(), 5_000);
 
       socket.addEventListener('open', () => {
         transmit(current, {
-          type: 'ext:hello', protocol, env, instanceId, profileId, pairingKey, capabilities: ['singleTabText'],
+          type: 'ext:hello', protocol, env, instanceId, profileId, pairingKey, capabilities: ['singleTabText', RESUME_CONVERSATIONS],
         });
       });
       socket.addEventListener('message', (event: MessageEvent<unknown>) => {
@@ -181,12 +257,14 @@ export default defineBackground(() => {
         if (message?.type === 'gw:hello_ack' && !current.acknowledged) {
           clearTimeout(helloTimeout);
           current.acknowledged = true;
+          current.resumeConversations = message.capabilities?.includes(RESUME_CONVERSATIONS) === true;
           retryMs = 1_000;
           void publishStatus(true);
         } else if (message?.type === 'gw:ping') {
           transmit(current, { type: 'ext:pong', nonce: message.nonce });
         } else if (current.acknowledged) {
           if (message?.type === 'gw:get_status') void publishStatus(true);
+          else if (message?.type === 'gw:prepare_chat') void prepare(current, message);
           else if (message?.type === 'gw:chat_request') void dispatch(current, message);
           else if (message?.type === 'gw:abort_request') abort(message.requestId);
         }
@@ -198,7 +276,7 @@ export default defineBackground(() => {
         connection = undefined;
         const chat = active;
         active = undefined;
-        if (chat?.document) toTab(chat.document.port, { type: 'abort_chat', requestId: chat.requestId });
+        if (chat?.running && chat.document) toTab(chat.document.port, { type: 'abort_chat', requestId: chat.requestId });
         retry();
       });
     } catch {
@@ -223,7 +301,7 @@ export default defineBackground(() => {
       port.disconnect();
       return;
     }
-    const document: TabDocument = { id, port };
+    const document: TabDocument = { id, documentId: sender.documentId, port };
     const previous = documents.get(id);
     if (previous) {
       removeDocument(previous);
@@ -239,7 +317,7 @@ export default defineBackground(() => {
       if (message.type === 'tab:ready' && message.url.startsWith(GEMINI_PREFIX)) {
         document.ready = message;
         void publishStatus();
-      } else if (message.type === 'tab:event' && active?.document === document && active.requestId === message.event.requestId) {
+      } else if (message.type === 'tab:event' && active?.running && active.document === document && active.requestId === message.event.requestId) {
         const { event } = message;
         transmit(active.connection, event);
         if (event.type !== 'ext:stream_delta') {

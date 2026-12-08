@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"slices"
@@ -39,6 +41,7 @@ var (
 	extensionDisconnected = newAPIError(http.StatusServiceUnavailable, "extension_disconnected", "The Gemini extension disconnected.")
 	bridgeBusy            = newAPIError(http.StatusTooManyRequests, "bridge_busy", "The gateway is busy. Try again later.")
 	invalidMessages       = newAPIError(http.StatusBadRequest, "invalid_messages", "Provide a non-empty messages list with valid roles and content.")
+	checkpointError       = newAPIError(http.StatusInternalServerError, "conversation_storage_error", "The conversation checkpoint could not be accessed.")
 )
 
 func newAPIError(status int, code, message string) *apiError {
@@ -124,6 +127,7 @@ func (s *Server) supportsModel(model string) bool {
 type chatRequest struct {
 	Model             string          `json:"model"`
 	ReasoningEffort   string          `json:"reasoning_effort"`
+	PromptCacheKey    string          `json:"prompt_cache_key"`
 	N                 int             `json:"n"`
 	ResponseFormat    json.RawMessage `json:"response_format"`
 	Logprobs          json.RawMessage `json:"logprobs"`
@@ -141,8 +145,8 @@ type chatRequest struct {
 type chatMessage struct {
 	Role       string          `json:"role"`
 	Content    json.RawMessage `json:"content"`
-	ToolCalls  []toolCall      `json:"tool_calls"`
-	ToolCallID string          `json:"tool_call_id"`
+	ToolCalls  []toolCall      `json:"tool_calls,omitempty"`
+	ToolCallID string          `json:"tool_call_id,omitempty"`
 }
 
 func decodeChat(w http.ResponseWriter, r *http.Request) (*chatRequest, *apiError) {
@@ -172,10 +176,21 @@ type preparedPrompt struct {
 	logicalChars int
 }
 
-func (req *chatRequest) prompt() (preparedPrompt, *apiError) {
+type chatHistory struct {
+	messagesXML  string
+	messageCount int
+	suffixOffset int
+	prefixHash   string
+	digest       hash.Hash
+	previousIDs  []string
+	tools        *toolProtocol
+	attachments  []attachment
+}
+
+func (req *chatRequest) history() (chatHistory, *apiError) {
 	var messages []chatMessage
 	if json.Unmarshal(req.Messages, &messages) != nil || len(messages) == 0 {
-		return preparedPrompt{}, invalidMessages
+		return chatHistory{}, invalidMessages
 	}
 	lastAssistant := -1
 	for i, msg := range messages {
@@ -183,26 +198,32 @@ func (req *chatRequest) prompt() (preparedPrompt, *apiError) {
 			lastAssistant = i
 		}
 	}
-	var attachments []attachment
+	history := chatHistory{messageCount: len(messages), digest: sha256.New()}
+	encoder := json.NewEncoder(history.digest)
+	hasToolResults := false
 	var prompt strings.Builder
 	prompt.WriteString("<messages>")
 	for i, msg := range messages {
 		switch msg.Role {
 		case "system", "developer", "user", "assistant", "tool":
 		default:
-			return preparedPrompt{}, invalidMessages
+			return chatHistory{}, invalidMessages
 		}
 		if len(msg.ToolCalls) > 0 && msg.Role != "assistant" {
-			return preparedPrompt{}, invalidMessages
+			return chatHistory{}, invalidMessages
 		}
 		if i > 0 {
 			prompt.WriteByte('\n')
 		}
+		if lastAssistant >= 0 && i == lastAssistant+1 {
+			history.suffixOffset = prompt.Len()
+		}
 		prompt.WriteString(`<message role="` + xmlAttribute(msg.Role) + `"`)
 		if msg.Role == "tool" {
 			if msg.ToolCallID == "" {
-				return preparedPrompt{}, invalidMessages
+				return chatHistory{}, invalidMessages
 			}
+			hasToolResults = hasToolResults || i > lastAssistant
 			prompt.WriteString(` call_id="` + xmlAttribute(msg.ToolCallID) + `"`)
 		}
 		prompt.WriteByte('>')
@@ -210,62 +231,97 @@ func (req *chatRequest) prompt() (preparedPrompt, *apiError) {
 		if !toolOnly {
 			var latest *[]attachment
 			if i > lastAssistant && msg.Role == "user" {
-				latest = &attachments
+				latest = &history.attachments
 			}
 			text, fault := msg.text(latest)
 			if fault != nil {
-				return preparedPrompt{}, fault
+				return chatHistory{}, fault
 			}
 			prompt.WriteString(xmlCdata(text))
+			if msg.Content[0] == '"' {
+				msg.Content, _ = json.Marshal(text)
+			}
 		}
 		if len(msg.ToolCalls) > 0 && !writeToolHistory(&prompt, msg.ToolCalls) {
-			return preparedPrompt{}, invalidMessages
+			return chatHistory{}, invalidMessages
 		}
 		prompt.WriteString("</message>")
+		if err := encoder.Encode(msg); err != nil {
+			return chatHistory{}, invalidMessages
+		}
+		if i == lastAssistant && i+1 < len(messages) {
+			history.prefixHash = hex.EncodeToString(history.digest.Sum(nil))
+		}
 	}
 	prompt.WriteString("</messages>")
-
+	history.messagesXML = prompt.String()
+	if history.prefixHash != "" && hasToolResults {
+		for _, call := range messages[lastAssistant].ToolCalls {
+			history.previousIDs = append(history.previousIDs, call.ID)
+		}
+	}
 	tools, fault := req.toolProtocol()
 	if fault != nil {
-		return preparedPrompt{}, fault
+		return chatHistory{}, fault
+	}
+	history.tools = tools
+	return history, nil
+}
+
+func (h chatHistory) replyHash(reply chatOutput) (string, error) {
+	content, _ := json.Marshal(reply.Content)
+	message := chatMessage{Role: reply.Role, Content: content, ToolCalls: reply.ToolCalls}
+	if err := json.NewEncoder(h.digest).Encode(message); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.digest.Sum(nil)), nil
+}
+
+func (h chatHistory) prompt(resume bool) (preparedPrompt, *apiError) {
+	contextText := h.messagesXML
+	if resume {
+		contextText = "<messages>" + h.messagesXML[h.suffixOffset:]
+		if len(h.previousIDs) > 0 {
+			ids, _ := json.Marshal(h.previousIDs)
+			contextText += "\n\nThe preceding reply's tool-call IDs in order are " + string(ids) + ". Match the new tool results by call_id."
+		}
 	}
 	var functions, rules string
-	if tools != nil {
-		definitions, err := json.Marshal(tools.functions)
+	if h.tools != nil {
+		definitions, err := json.Marshal(h.tools.functions)
 		if err != nil {
 			return preparedPrompt{}, invalidTools
 		}
 		functions = "\n\n<functions>" + xmlCdata(string(definitions)) + "</functions>"
-		rules = "\n\n" + tools.instructions()
+		rules = "\n\n" + h.tools.instructions()
 	}
-	prompt.WriteString(functions)
-	contextText := prompt.String()
+	contextText += functions
 	ruleChars := utf8.RuneCountInString(rules)
 	prepared := preparedPrompt{
-		tools: tools, attachments: attachments,
+		tools: h.tools, attachments: h.attachments,
 		logicalChars: utf8.RuneCountInString(contextText) + ruleChars,
 	}
 	if prepared.logicalChars <= maxInlinePromptChars {
 		prepared.text = contextText + rules
 		return prepared, nil
 	}
-	if len(attachments) >= maxAttachments {
+	if len(h.attachments) >= maxAttachments {
 		message := fmt.Sprintf("长文本转文件需要保留一个附件槽位，最多支持 %d 个用户附件。", maxAttachments-1)
 		return preparedPrompt{}, newAPIError(http.StatusBadRequest, "invalid_attachment", message)
 	}
 
 	contents := []byte(contextText)
 	hash := sha256.Sum256(contents)
-	names := make(attachmentNames, len(attachments)+1)
-	for _, item := range attachments {
+	names := make(attachmentNames, len(h.attachments)+1)
+	for _, item := range h.attachments {
 		names[strings.ToLower(item.Filename)] = 2
 	}
-	filename := names.unique(fmt.Sprintf("gt2a_context_m%d_%x.txt", len(messages), hash[:3]))
-	prepared.attachments = append(attachments, attachment{
+	filename := names.unique(fmt.Sprintf("gt2a_context_m%d_%x.txt", h.messageCount, hash[:3]))
+	prepared.attachments = append(h.attachments, attachment{
 		Filename: filename, MIMEType: "text/plain", Base64: base64.StdEncoding.EncodeToString(contents),
 	})
 	intro := fmt.Sprintf("The conversation history and available <functions> are provided in the attached file `%s`. Read it carefully and respond to the latest turn.", filename)
-	if tools != nil && utf8.RuneCountInString(intro)+utf8.RuneCountInString(functions)+ruleChars <= maxInlinePromptChars {
+	if h.tools != nil && utf8.RuneCountInString(intro)+utf8.RuneCountInString(functions)+ruleChars <= maxInlinePromptChars {
 		intro += functions
 	}
 	prepared.text = intro + rules
@@ -361,22 +417,25 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		newAPIError(http.StatusBadRequest, "unsupported_reasoning_effort", "The requested reasoning_effort is not supported.").write(w)
 		return
 	}
-	prepared, fault := req.prompt()
+	history, fault := req.history()
 	if fault != nil {
 		fault.write(w)
 		return
 	}
 
-	ext, run, fault := s.acquire(r.Context())
+	ctx := r.Context()
+	ext, run, fault := s.acquire(ctx)
 	if fault != nil {
-		if r.Context().Err() == nil {
+		if ctx.Err() == nil {
 			fault.write(w)
 		}
 		return
 	}
 	abort := false
 	defer func() {
-		if !abort {
+		if abort {
+			go s.abortAndRelease(ext, run)
+		} else {
 			s.release(ext)
 		}
 	}()
@@ -385,23 +444,78 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	case <-ext.ctx.Done():
 		extensionDisconnected.write(w)
 		return
-	case <-r.Context().Done():
+	case <-ctx.Done():
 		return
 	}
 
+	namespace := ""
+	if sessionID := r.Header.Get("X-Gt2a-Session-Id"); sessionID != "" {
+		namespace = "sid:" + sessionID
+	} else if req.PromptCacheKey != "" {
+		namespace = "pc:" + req.PromptCacheKey
+	}
+
+	db, profileID := s.opts.DB, s.opts.ProfileID
+	targetURL := ""
+	if db != nil && history.prefixHash != "" {
+		url, err := db.FindCheckpoint(ctx, profileID, namespace, history.prefixHash)
+		if err != nil {
+			if ctx.Err() == nil {
+				checkpointError.write(w)
+			}
+			return
+		}
+		if geminiConversationURL.MatchString(url) {
+			targetURL = url
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	abort = true
+	confirmedURL, fault := s.prepareChat(ctx, ext, run, targetURL)
+	if ctx.Err() != nil {
+		return
+	}
+	if fault != nil {
+		fault.write(w)
+		return
+	}
+
+	resume := targetURL != "" && confirmedURL == targetURL
+	prepared, fault := history.prompt(resume)
+	if fault != nil {
+		fault.write(w)
+		return
+	}
 	payload, _ := json.Marshal(chatTask{
 		Type: "gw:chat_request", RequestID: run.id, Model: model, ReasoningEffort: effort,
-		Prompt: prepared.text, Attachments: prepared.attachments,
+		Prompt: prepared.text, Attachments: prepared.attachments, ConversationURL: confirmedURL,
 	})
 	if len(payload) > maxChatBytes {
 		newAPIError(http.StatusRequestEntityTooLarge, "request_too_large", "The serialized chat request exceeds 64 MiB.").write(w)
 		return
 	}
-	if r.Context().Err() != nil {
+	if ctx.Err() != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ext.ctx, wsWriteTimeout)
-	err := ext.conn.Write(ctx, websocket.MessageText, payload)
+	if run.finished() {
+		run.prepareFailure().write(w)
+		return
+	}
+	if resume {
+		if err := db.ForgetCheckpoint(ctx, profileID, confirmedURL); err != nil {
+			if ctx.Err() == nil {
+				checkpointError.write(w)
+			}
+			return
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	writeCtx, cancel := context.WithTimeout(ext.ctx, wsWriteTimeout)
+	err := ext.conn.Write(writeCtx, websocket.MessageText, payload)
 	cancel()
 	if err != nil {
 		s.disconnect(ext)
@@ -414,14 +528,23 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		promptTokens: estimateTokens(prepared.logicalChars),
 		response:     chatResponse{ID: "chatcmpl-" + run.id, Created: time.Now().Unix(), Model: model},
 	}
+	if resume {
+		reply.resumeURL = confirmedURL
+	}
+	if db != nil {
+		reply.saveCheckpoint = func(ctx context.Context, url string, message chatOutput) *apiError {
+			fullHash, err := history.replyHash(message)
+			if err != nil || db.SaveCheckpoint(ctx, profileID, namespace, fullHash, url, model, effort) != nil {
+				return checkpointError
+			}
+			return nil
+		}
+	}
 	if prepared.tools != nil {
 		reply.parser = &toolCallParser{protocol: prepared.tools}
 	}
-	fault, abort = s.relayChat(r.Context(), ext, run, reply)
-	if abort {
-		go s.abortAndRelease(ext, run)
-	}
-	if fault != nil {
+	fault, abort = s.relayChat(ctx, ext, run, reply)
+	if fault != nil && ctx.Err() == nil {
 		reply.fail(fault)
 	}
 }

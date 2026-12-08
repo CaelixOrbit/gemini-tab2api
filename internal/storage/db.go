@@ -27,13 +27,12 @@ CREATE TABLE IF NOT EXISTS conversations (
 );
 CREATE TABLE IF NOT EXISTS route_pointers (
     profile_id TEXT NOT NULL,
-    tools_hash TEXT NOT NULL,
     namespace_id TEXT NOT NULL,
     prefix_hash TEXT NOT NULL,
-    conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL UNIQUE REFERENCES conversations(conversation_id) ON DELETE CASCADE,
     previous_tool_call_ids_json TEXT NOT NULL DEFAULT '[]',
     updated_at INTEGER NOT NULL,
-    PRIMARY KEY (profile_id, tools_hash, namespace_id, prefix_hash)
+    PRIMARY KEY (profile_id, namespace_id, prefix_hash)
 );`
 
 type DB struct {
@@ -49,7 +48,7 @@ func OpenDB(path string) (*DB, error) {
 	conn.SetMaxOpenConns(1)
 	tx, err := conn.Begin()
 	if err == nil {
-		if _, err = tx.Exec(schema); err == nil {
+		if err = initSchema(tx); err == nil {
 			err = tx.Commit()
 		} else {
 			tx.Rollback()
@@ -60,6 +59,20 @@ func OpenDB(path string) (*DB, error) {
 		return nil, fmt.Errorf("initialize state database: %w", err)
 	}
 	return &DB{conn: conn}, nil
+}
+
+func initSchema(tx *sql.Tx) error {
+	var legacy bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('route_pointers') WHERE name = 'tools_hash')`).Scan(&legacy); err != nil {
+		return err
+	}
+	if legacy {
+		if _, err := tx.Exec(`ALTER TABLE route_pointers RENAME TO route_pointers_legacy`); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(schema)
+	return err
 }
 
 func (d *DB) EnsureIdentity(browserKind string) (instanceID, profileID string, err error) {

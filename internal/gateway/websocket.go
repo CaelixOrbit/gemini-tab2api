@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
+	"slices"
 	"time"
 
 	"github.com/coder/websocket"
@@ -15,16 +17,23 @@ import (
 const (
 	handshakeTimeout = 5 * time.Second
 	wsWriteTimeout   = 5 * time.Second
+	prepareTimeout   = 20 * time.Second
 	pingInterval     = 20 * time.Second
 	idleTimeout      = 60 * time.Second
 	abortGrace       = 5 * time.Second
+
+	resumeCapability = "resumeConversations"
+	geminiAppURL     = "https://gemini.google.com/app"
 )
 
+var geminiConversationURL = regexp.MustCompile(`^https://gemini\.google\.com/app/[A-Za-z0-9_-]+$`)
+
 type extension struct {
-	conn   *websocket.Conn
-	ctx    context.Context
-	cancel context.CancelFunc
-	ready  chan struct{}
+	conn                *websocket.Conn
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	ready               chan struct{}
+	resumeConversations bool
 
 	access       string
 	models       []string
@@ -35,16 +44,17 @@ type extension struct {
 }
 
 type chatRun struct {
-	id      string
-	deltas  chan string
-	done    chan struct{}
-	discard chan struct{}
-	result  extensionMessage
+	id       string
+	prepared chan string
+	deltas   chan string
+	done     chan struct{}
+	discard  chan struct{}
+	result   extensionMessage
 }
 
 func (e *extension) beginLocked() *chatRun {
 	e.run = &chatRun{
-		id: uuidV4(), deltas: make(chan string, 4), done: make(chan struct{}), discard: make(chan struct{}),
+		id: uuidV4(), prepared: make(chan string, 1), deltas: make(chan string, 4), done: make(chan struct{}), discard: make(chan struct{}),
 	}
 	return e.run
 }
@@ -68,12 +78,19 @@ func (r *chatRun) finished() bool {
 }
 
 type extensionHello struct {
-	Type       string `json:"type"`
-	Protocol   int    `json:"protocol"`
-	Env        string `json:"env"`
-	InstanceID string `json:"instanceId"`
-	ProfileID  string `json:"profileId"`
-	PairingKey string `json:"pairingKey"`
+	Type         string   `json:"type"`
+	Protocol     int      `json:"protocol"`
+	Env          string   `json:"env"`
+	InstanceID   string   `json:"instanceId"`
+	ProfileID    string   `json:"profileId"`
+	PairingKey   string   `json:"pairingKey"`
+	Capabilities []string `json:"capabilities"`
+}
+
+type prepareTask struct {
+	Type            string `json:"type"`
+	RequestID       string `json:"requestId"`
+	ConversationURL string `json:"conversationUrl,omitempty"`
 }
 
 type chatTask struct {
@@ -83,6 +100,7 @@ type chatTask struct {
 	ReasoningEffort string       `json:"reasoningEffort"`
 	Prompt          string       `json:"prompt"`
 	Attachments     []attachment `json:"attachments,omitempty"`
+	ConversationURL string       `json:"conversationUrl"`
 }
 
 type extensionMessage struct {
@@ -91,6 +109,7 @@ type extensionMessage struct {
 	Access          string   `json:"access"`
 	AvailableModels []string `json:"availableModels"`
 	RequestID       string   `json:"requestId"`
+	ConversationURL string   `json:"conversationUrl"`
 	Channel         string   `json:"channel"`
 	Delta           string   `json:"delta"`
 	Code            string   `json:"code"`
@@ -127,7 +146,11 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ext := &extension{conn: conn, ctx: ctx, cancel: stop, ready: make(chan struct{}), access: "unknown", lastPong: time.Now()}
+	resumable := slices.Contains(hello.Capabilities, resumeCapability)
+	ext := &extension{
+		conn: conn, ctx: ctx, cancel: stop, ready: make(chan struct{}), resumeConversations: resumable,
+		access: "unknown", lastPong: time.Now(),
+	}
 	s.mu.Lock()
 	if helloCtx.Err() != nil {
 		s.mu.Unlock()
@@ -138,8 +161,12 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	defer s.disconnect(ext)
 
+	capabilities := []string{"singleTabText"}
+	if resumable {
+		capabilities = append(capabilities, resumeCapability)
+	}
 	ack := map[string]any{
-		"type": "gw:hello_ack", "connectionId": uuidV4(), "capabilities": []string{"singleTabText"},
+		"type": "gw:hello_ack", "connectionId": uuidV4(), "capabilities": capabilities,
 		"limits": map[string]any{
 			"maxConcurrency": 1, "maxQueued": maxQueued, "maxWarmTabs": s.opts.MaxWarmTabs,
 			"maxChatBytes": maxChatBytes, "maxReplyBytes": maxReplyBytes,
@@ -204,9 +231,16 @@ func (s *Server) dispatch(ext *extension, msg extensionMessage) *chatRun {
 		default:
 			return nil
 		}
-	case "ext:stream_delta", "ext:stream_done", "ext:stream_error", "ext:request_cancelled":
+	case "ext:chat_ready", "ext:stream_delta", "ext:stream_done", "ext:stream_error", "ext:request_cancelled":
 		run := ext.run
 		if run == nil || run.id != msg.RequestID || run.finished() {
+			return nil
+		}
+		if msg.Type == "ext:chat_ready" {
+			select {
+			case run.prepared <- msg.ConversationURL:
+			default:
+			}
 			return nil
 		}
 		if msg.Type == "ext:stream_delta" {
@@ -224,6 +258,44 @@ func (s *Server) dispatch(ext *extension, msg extensionMessage) *chatRun {
 		return nil
 	}
 	return nil
+}
+
+func (r *chatRun) prepareFailure() *apiError {
+	if r.result.Type == "ext:stream_error" {
+		return r.result.apiError()
+	}
+	return newAPIError(http.StatusServiceUnavailable, "gemini_tab_unavailable", "The extension did not prepare the Gemini tab.")
+}
+
+func (s *Server) prepareChat(ctx context.Context, ext *extension, run *chatRun, target string) (string, *apiError) {
+	writeCtx, cancel := context.WithTimeout(ext.ctx, wsWriteTimeout)
+	err := ext.write(writeCtx, prepareTask{Type: "gw:prepare_chat", RequestID: run.id, ConversationURL: target})
+	cancel()
+	if err != nil {
+		s.disconnect(ext)
+		return "", extensionDisconnected
+	}
+
+	timer := time.NewTimer(prepareTimeout)
+	defer timer.Stop()
+	select {
+	case url := <-run.prepared:
+		if run.finished() {
+			return "", run.prepareFailure()
+		}
+		if url == geminiAppURL || (target != "" && url == target) {
+			return url, nil
+		}
+		return "", newAPIError(http.StatusServiceUnavailable, "gemini_tab_unavailable", "The extension did not confirm the requested Gemini page or a blank conversation.")
+	case <-run.done:
+		return "", run.prepareFailure()
+	case <-ctx.Done():
+		return "", nil
+	case <-ext.ctx.Done():
+		return "", extensionDisconnected
+	case <-timer.C:
+		return "", newAPIError(http.StatusGatewayTimeout, "gemini_prepare_timeout", "Gemini did not confirm a page before the preparation deadline.")
+	}
 }
 
 func (s *Server) heartbeat(ext *extension) {
