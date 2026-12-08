@@ -29,6 +29,7 @@ export type RunChat = {
   prompt: string;
   attachments?: Attachment[];
   conversationUrl: string;
+  env?: 'prod' | 'dev';
 };
 export type ToTab = RunChat | { type: 'abort_chat'; requestId: string } | { type: 'check_quota'; requestId: string };
 

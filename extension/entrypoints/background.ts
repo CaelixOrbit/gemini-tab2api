@@ -72,6 +72,7 @@ export default defineBackground(() => {
   let maxConcurrency = DEFAULT_MAX_CONCURRENCY;
   let maxWarmTabs = DEFAULT_MAX_WARM_TABS;
   let connection: Connection | undefined;
+  let bootstrapEnv: Bootstrap['env'] | undefined;
   let connecting = false;
   let retryMs = 1_000;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -216,7 +217,7 @@ export default defineBackground(() => {
       return;
     }
     chat.running = true;
-    if (!toTab(tab.port, { ...request, type: 'run_chat' })) {
+    if (!toTab(tab.port, { ...request, type: 'run_chat', env: bootstrapEnv })) {
       fail(chat, accessError(request.requestId, 'unknown'));
       return;
     }
@@ -260,6 +261,7 @@ export default defineBackground(() => {
       if (protocol !== 1 || url.protocol !== 'ws:' || url.hostname !== '127.0.0.1') {
         throw new Error('Unsupported bridge bootstrap.');
       }
+      bootstrapEnv = env;
       const socket = new WebSocket(url);
       const current: Connection = { socket, acknowledged: false, resumeConversations: false };
       connection = current;

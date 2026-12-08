@@ -20,6 +20,7 @@ type Run = {
   lastNetworkId: number;
   candidates: Map<number, Capture>;
   pending: Map<number, { transport: Transport; startedAt: number }>;
+  slowAbort: boolean;
   capture?: Capture;
   failure?: { error: dom.GeminiError; at: number };
   stats: {
@@ -243,6 +244,7 @@ export default defineContentScript({
       console.info('[gt2a] chat', {
         id: requestId.slice(0, 8),
         ...run.stats,
+        slowAbort: run.slowAbort,
         terminal: terminal.type,
         ...(terminal.type === 'ext:stream_error' ? { code: terminal.code } : {}),
         loggedIn: dom.isLoggedIn(),
@@ -305,7 +307,7 @@ export default defineContentScript({
           run.stats.ends.push({ reason, httpStatus: Number.isInteger(httpStatus) ? httpStatus : undefined });
         }
         if (!run.capture) {
-          if (data.reason === 'abort' && run.candidates.size === 0) {
+          if (!run.slowAbort && data.reason === 'abort' && run.candidates.size === 0) {
             run.failure = {
               error: new dom.GeminiError('gemini_reply_unavailable', 'Gemini ended the reply stream before any text arrived.', 504),
               at: performance.now(),
@@ -365,6 +367,7 @@ export default defineContentScript({
           active = {
             requestId: message.requestId, port: connection, controller: new AbortController(),
             reply: new ReplyBuffer(), lastNetworkId: 0, candidates: new Map(), pending: new Map(),
+            slowAbort: message.env === 'dev',
             stats: {
               requests: 0, early: 0, accepted: 0, snapshots: 0, texts: 0, sent: 0,
               sawStop: false, earlyOffsetsMs: [], droppedSnapshots: 0, rejectedTexts: 0, ends: [],
