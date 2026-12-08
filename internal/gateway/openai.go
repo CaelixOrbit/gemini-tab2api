@@ -449,9 +449,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	namespace := ""
-	if sessionID := r.Header.Get("X-Gt2a-Session-Id"); sessionID != "" {
-		namespace = "sid:" + sessionID
-	} else if req.PromptCacheKey != "" {
+	if req.PromptCacheKey != "" {
 		namespace = "pc:" + req.PromptCacheKey
 	}
 

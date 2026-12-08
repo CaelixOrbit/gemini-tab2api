@@ -162,7 +162,7 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 
 1. **联合定位键定义**：
    - **`profile_id`**：当前使用的受管浏览器 Profile 标识，确保账号级物理隔离。
-   - **`namespace_id`**：优先取非空 `X-Gt2a-Session-Id`，记为 `"sid:<val>"`；否则取非空 `prompt_cache_key`，记为 `"pc:<val>"`；都没有时为空串。
+   - **`namespace_id`**：非空 `prompt_cache_key` 记为 `"pc:<val>"`；未提供或为空时，命名空间为空串。
    - **`prefix_hash`**：按顺序序列化消息所得的 SHA-256 十六进制指纹，包含角色、正文、原始附件内容和工具调用/结果。只在非空后缀之前的最后一条 `assistant` 消息边界查找，不能仅凭命名空间或当前活动页面续聊。`tools`、`tool_choice`、模型和思考档位均不入键，仅改变这些设置不触发新分支。
 
 2. **当前实现：单标签页续聊和检查点**：
@@ -174,7 +174,7 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 
 4. **后续标签页池设计（当前未实现）**：
    - **分支并存与并发隔离**：主 Agent 与并发子 Agent（如共享同一 `prompt_cache_key` 的多个 `explore` 任务）因历史消息前缀不同，各自生成独立的 `prefix_hash`，天然隔离到不同网页标签页互不干扰；用户在客户端修改历史消息时亦自动开启新分支且**绝不关闭或销毁同命名空间下的旧标签页**。
-   - **目标 URL 忙碌自动分叉**：并发互斥锁由 Go 网关在内存中维护（`map[string]bool`），粒度绑定在具体的 `conversation_url` 上。同一命名空间下的不同分支可在 `max_concurrency` 配额内完全并行执行；若极短时间内多个请求命中完全相同的三元组且目标 `conversation_url` 正被占用，后到请求自动跳过复用并**新开一个空白对话标签页并发执行**（仅当客户端通过 `X-Gt2a-Session-Id` 显式要求严格单会话锁时才返回 HTTP `409`）。
+   - **目标 URL 忙碌自动分叉**：并发互斥锁由 Go 网关在内存中维护（`map[string]bool`），粒度绑定在具体的 `conversation_url` 上。同一命名空间下的不同分支可在 `max_concurrency` 配额内完全并行执行；若极短时间内多个请求命中完全相同的三元组且目标 `conversation_url` 正被占用，后到请求自动跳过复用并**新开一个空白对话标签页并发执行**。
    - **可配置标签页池上限（LRU 淘汰与恢复）**：单 Profile 活跃浏览器标签页上限由 `config.json` 中的 `max_warm_tabs` 控制（默认 `8`，可在桌面 GUI 面板中随时调整并热生效）。当需要新开对话且活跃标签页达到上限时，按 LRU 策略自动关闭最久未活动的**空闲**标签页以释放内存；因 `conversation_url` 仍持久化在 SQLite 中（保留 `7` 天自动过期清理），后续若再次命中该分支，在池中重新导航打开该 URL 即可无缝恢复。
 
 ### 5.2 SQLite 数据库结构（`state.sqlite3`）
@@ -280,7 +280,7 @@ stopped ──(启动登录/配置)──► login_visible ──(检测到 acce
 
 - **`GET /v1/models`**：支持动态账号能力缓存与静态兜底。若浏览器已完成登录探测且上报了 `availableModels`，则返回当前账号实际可用的模型列表；未启动时返回内置静态桥接模型列表（如 `gemini-4-hydrogen`、`gemini-4-neon`）。
 - **`POST /v1/chat/completions`**：
-  - **支持参数**：`messages`（`system` / `developer` / `user` / `assistant` / `tool`）、`model`、`reasoning_effort`（`none` / `minimal` / `low` / `medium` / `high` / `xhigh`，其中 `none`/`minimal` 映射至最低可用思考档位）、`stream`、`stream_options.include_usage`、`tools`、`tool_choice`、`parallel_tool_calls`、`prompt_cache_key`（及请求头 `X-Gt2a-Session-Id`）。
+  - **支持参数**：`messages`（`system` / `developer` / `user` / `assistant` / `tool`）、`model`、`reasoning_effort`（`none` / `minimal` / `low` / `medium` / `high` / `xhigh`，其中 `none`/`minimal` 映射至最低可用思考档位）、`stream`、`stream_options.include_usage`、`tools`、`tool_choice`、`parallel_tool_calls`、`prompt_cache_key`。
   - **兼容忽略参数**：`max_tokens`、`max_completion_tokens`、`stop`、`temperature`、`top_p`、`presence_penalty`、`frequency_penalty`、`seed`、`user`（解析通过但不中断请求，避免主流 Agent SDK 因默认携带长度或停止词参数而报错）。
   - **显式拒绝参数**：`n > 1`、非文本 `response_format`、`logprobs` 或旧版 `functions`（返回 HTTP `400 unsupported_parameter`）。
 
