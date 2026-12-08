@@ -33,6 +33,9 @@ type Run = {
     droppedSnapshots: number;
     rejectedTexts: number;
     ends: { reason: EndReason; httpStatus?: number }[];
+    pending: number;
+    pendingOffsets: number[];
+    createdAt: number;
   };
 };
 
@@ -245,8 +248,15 @@ export default defineContentScript({
       const data = event.data;
       const run = active;
       if (data?.source !== NET_SOURCE || data.endpoint !== 'process_session' || !run ||
-          run.controller.signal.aborted || run.submittedAt === undefined ||
+          run.controller.signal.aborted ||
           !Number.isSafeInteger(data.id) || data.id <= 0 || (data.transport !== 'fetch' && data.transport !== 'xhr')) return;
+      if (run.submittedAt === undefined) {
+        if (data.phase === 'request') {
+          run.stats.pending++;
+          if (run.stats.pendingOffsets.length < 5) run.stats.pendingOffsets.push(Math.round(performance.now() - run.stats.createdAt));
+        }
+        return;
+      }
       if (data.phase === 'request') {
         run.stats.requests++;
         if (Number.isFinite(data.startedAt) && data.startedAt < run.submittedAt) {
@@ -283,7 +293,15 @@ export default defineContentScript({
         if (run.stats.ends.length < 5 && (reason === 'load' || reason === 'error' || reason === 'abort' || reason === 'timeout')) {
           run.stats.ends.push({ reason, httpStatus: Number.isInteger(httpStatus) ? httpStatus : undefined });
         }
-        if (!run.capture) return;
+        if (!run.capture) {
+          if (data.reason === 'abort' && run.candidates.size === 0) {
+            run.failure = {
+              error: new dom.GeminiError('gemini_reply_unavailable', 'Gemini ended the reply stream before any text arrived.', 504),
+              at: performance.now(),
+            };
+          }
+          return;
+        }
         if (data.httpStatus === undefined || isSuccess(data.httpStatus)) {
           if (data.reason === 'abort') return;
           if (data.reason === 'load') {
@@ -339,6 +357,7 @@ export default defineContentScript({
             stats: {
               requests: 0, early: 0, accepted: 0, snapshots: 0, texts: 0, sent: 0,
               sawStop: false, earlyOffsetsMs: [], droppedSnapshots: 0, rejectedTexts: 0, ends: [],
+              pending: 0, pendingOffsets: [], createdAt: performance.now(),
             },
           };
           void chat(active, message);
