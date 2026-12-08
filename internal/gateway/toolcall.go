@@ -232,7 +232,7 @@ var (
 )
 
 func invalidToolCall(message string) *apiError {
-	return newAPIError(http.StatusBadGateway, "invalid_tool_call", message)
+	return newAPIError(http.StatusBadGateway, "invalid_tool_call", message).withDiagnostic(message)
 }
 
 func decodeXMLAttribute(value string) (string, bool) {

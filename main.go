@@ -125,6 +125,7 @@ func run(ctx context.Context, dev bool, browserOverride string) error {
 	if err != nil {
 		return fmt.Errorf("start gateway: %w", err)
 	}
+	log.Printf("gateway event=started env=%s browser=%s", e.Mode, kind)
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -149,6 +150,14 @@ func run(ctx context.Context, dev bool, browserOverride string) error {
 	if err != nil {
 		return err
 	}
+	log.Printf("gateway event=managed_browser_started browser=%s", kind)
+	defer func() {
+		reason := "browser_exit"
+		if ctx.Err() != nil {
+			reason = "shutdown"
+		}
+		log.Printf("gateway event=managed_browser_ended browser=%s reason=%s", kind, reason)
+	}()
 
 	deadline := time.NewTimer(3 * time.Second)
 	defer deadline.Stop()

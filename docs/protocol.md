@@ -300,3 +300,8 @@ stopped ──(启动登录/配置)──► login_visible ──(检测到 acce
 | **502** | `server_error` | `invalid_tool_call`、`tool_call_required`、`gemini_rpc_error`、`gemini_network_ambiguous` |
 | **503** | `server_error` | `extension_unavailable`、`extension_disconnected`、`gemini_tab_unavailable`、`gemini_ui_unavailable`、`gemini_attachment_upload_failed` |
 | **504** | `server_error` | `bridge_queue_timeout`、`gemini_reply_timeout`、`gemini_reply_unavailable` |
+
+### 7.3 终端诊断日志
+
+- 用网关生成的 `request_id` 关联排队、扩展任务和 `event=chat_end`；客户端自动重试会有新的 ID。终态记录路由结果、阶段、耗时和 `outcome`。错误写出前记录 `error_code`；`status` 表示逻辑 API 状态，`sse_started=true` 时 HTTP 状态可能已是 200，不能据此判定成功。
+- 扩展事件只记录握手结果、访问状态变化、断开和取消收敛等，不记每次心跳或流式增量。扩展错误只记录受控错误码；网关工具解析错误保留固定理由。不写入请求或回复正文、凭据、工具参数、附件信息明文或完整会话 URL；`request_log` 仍为后续设计。

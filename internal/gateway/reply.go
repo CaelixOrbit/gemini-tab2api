@@ -52,6 +52,7 @@ type tokenUsage struct {
 type chatReply struct {
 	w              http.ResponseWriter
 	response       chatResponse
+	finishReason   string
 	stream         bool
 	includeUsage   bool
 	started        bool
@@ -97,7 +98,7 @@ func (s *Server) relayChat(ctx context.Context, ext *extension, run *chatRun, re
 func (r *chatReply) add(delta string) (*apiError, bool) {
 	r.replyBytes += len(delta)
 	if r.replyBytes > maxReplyBytes {
-		return newAPIError(http.StatusBadGateway, "gemini_rpc_error", "The Gemini reply exceeds 64 MiB."), false
+		return newAPIError(http.StatusBadGateway, "gemini_rpc_error", "The Gemini reply exceeds 64 MiB.").withDiagnostic("reply_size_limit"), false
 	}
 	var fault *apiError
 	if r.parser != nil {
@@ -128,7 +129,7 @@ func (r *chatReply) complete(ctx context.Context, run *chatRun) *apiError {
 	case "ext:stream_error":
 		return run.result.apiError()
 	case "ext:request_cancelled":
-		return newAPIError(http.StatusServiceUnavailable, "gemini_tab_unavailable", "The extension cancelled the request.")
+		return newAPIError(http.StatusServiceUnavailable, "gemini_tab_unavailable", "The extension cancelled the request.").withDiagnostic("extension_cancelled")
 	case "ext:stream_done":
 		if r.resumeURL != "" && run.result.ConversationURL != r.resumeURL {
 			return newAPIError(http.StatusServiceUnavailable, "gemini_conversation_changed", "Gemini completed the reply outside the confirmed conversation.")
@@ -178,7 +179,9 @@ func (r *chatReply) finish(ctx context.Context, conversationURL string) *apiErro
 		r.response.Object = "chat.completion"
 		r.response.Choices = []chatChoice{{Message: message, FinishReason: &reason}}
 		r.response.Usage = usage
-		writeJSON(r.w, http.StatusOK, r.response)
+		if writeJSON(r.w, http.StatusOK, r.response) == nil {
+			r.finishReason = reason
+		}
 		return nil
 	}
 	if r.beginStream() != nil {
@@ -203,7 +206,9 @@ func (r *chatReply) finish(ctx context.Context, conversationURL string) *apiErro
 			return nil
 		}
 	}
-	_ = writeSSEData(r.w, "[DONE]")
+	if writeSSEData(r.w, "[DONE]") == nil {
+		r.finishReason = reason
+	}
 	return nil
 }
 
@@ -289,6 +294,7 @@ func (m extensionMessage) apiError() *apiError {
 		message = "The Gemini extension could not complete the request."
 	}
 	fault := newAPIError(status, code, message)
+	fault.external = true
 	if status == http.StatusTooManyRequests && m.RetryAfterSec > 0 {
 		fault.retryAfter = m.RetryAfterSec
 	}

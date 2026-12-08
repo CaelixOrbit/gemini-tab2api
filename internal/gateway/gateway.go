@@ -86,8 +86,8 @@ func New(opts Options) *Server {
 	s := &Server{opts: opts, ctx: ctx, stop: stop}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ws", s.serveWS)
-	mux.HandleFunc("/v1/models", s.authenticate(http.MethodGet, s.models))
-	mux.HandleFunc("/v1/chat/completions", s.authenticate(http.MethodPost, s.chatCompletions))
+	mux.HandleFunc("/v1/models", s.authenticate("/v1/models", http.MethodGet, s.models))
+	mux.HandleFunc("/v1/chat/completions", s.authenticate("/v1/chat/completions", http.MethodPost, s.chatCompletions))
 	s.http = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ErrorLog: opts.Logger}
 	return s
 }
@@ -111,7 +111,7 @@ func (s *Server) Start() (net.Addr, error) {
 	s.addr = ln.Addr()
 	go func() {
 		if err := s.http.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			s.opts.Logger.Printf("gateway: HTTP serve: %v", err)
+			s.opts.Logger.Print("gateway event=http_serve_failed")
 		}
 	}()
 	return s.addr, nil
@@ -162,7 +162,7 @@ func (s *Server) disconnect(ext *extension) {
 	s.mu.Unlock()
 }
 
-func (s *Server) acquire(ctx context.Context) (*extension, *chatRun, *apiError) {
+func (s *Server) acquire(ctx context.Context, requestID string) (*extension, *chatRun, *apiError) {
 	s.mu.Lock()
 	ext := s.active
 	if ext == nil {
@@ -178,20 +178,22 @@ func (s *Server) acquire(ctx context.Context) (*extension, *chatRun, *apiError) 
 		return nil, nil, fault
 	}
 	if ext.run == nil && len(ext.queue) == 0 {
-		run := ext.beginLocked()
+		run := ext.beginLocked(requestID)
 		s.mu.Unlock()
 		return ext, run, nil
 	}
 	if len(ext.queue) == maxQueued {
 		s.mu.Unlock()
-		return nil, nil, bridgeBusy
+		return nil, nil, bridgeBusy.withDiagnostic("queue_full")
 	}
 	ready := make(chan struct{}, 1)
 	ext.queue = append(ext.queue, ready)
+	depth := len(ext.queue)
 	s.mu.Unlock()
 
 	wait, cancel := context.WithTimeout(ctx, s.opts.QueueTimeout)
 	defer cancel()
+	s.opts.Logger.Printf("gateway event=chat_queued request_id=%s queue_depth=%d", requestID, depth)
 	select {
 	case <-ready:
 	case <-wait.Done():
@@ -207,13 +209,13 @@ func (s *Server) acquire(ctx context.Context) (*extension, *chatRun, *apiError) 
 	}
 	if wait.Err() != nil {
 		ext.wakeNextLocked()
-		return nil, nil, bridgeBusy
+		return nil, nil, bridgeBusy.withDiagnostic("queue_timeout")
 	}
 	if fault := accessError(ext.access); fault != nil {
 		ext.wakeNextLocked()
 		return nil, nil, fault
 	}
-	return ext, ext.beginLocked(), nil
+	return ext, ext.beginLocked(requestID), nil
 }
 
 func (s *Server) release(ext *extension) {

@@ -33,8 +33,10 @@ type apiError struct {
 	Type    string `json:"type"`
 	Code    string `json:"code"`
 
-	status     int
-	retryAfter int
+	status           int
+	retryAfter       int
+	external         bool
+	diagnosticReason string
 }
 
 var (
@@ -57,6 +59,12 @@ func newAPIError(status int, code, message string) *apiError {
 	return err
 }
 
+func (e *apiError) withDiagnostic(reason string) *apiError {
+	fault := *e
+	fault.diagnosticReason = reason
+	return &fault
+}
+
 func (e *apiError) body() map[string]*apiError {
 	return map[string]*apiError{"error": e}
 }
@@ -71,21 +79,23 @@ func (e *apiError) write(w http.ResponseWriter) {
 	writeJSON(w, e.status, e.body())
 }
 
-func writeJSON(w http.ResponseWriter, status int, value any) {
+func writeJSON(w http.ResponseWriter, status int, value any) error {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
+	return json.NewEncoder(w).Encode(value)
 }
 
-func (s *Server) authenticate(method string, next http.HandlerFunc) http.HandlerFunc {
+func (s *Server) authenticate(route, method string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 		if !ok || !strings.EqualFold(scheme, "Bearer") || s.opts.APIKey == "" ||
 			subtle.ConstantTimeCompare([]byte(token), []byte(s.opts.APIKey)) != 1 {
+			s.opts.Logger.Printf("gateway event=http_rejected route=%s error_code=invalid_api_key status=401", route)
 			newAPIError(http.StatusUnauthorized, "invalid_api_key", "A valid Bearer API key is required.").write(w)
 			return
 		}
 		if r.Method != method {
+			s.opts.Logger.Printf("gateway event=http_rejected route=%s error_code=method_not_allowed status=405", route)
 			w.Header().Set("Allow", method)
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 			return
@@ -392,18 +402,34 @@ func accessError(access string) *apiError {
 }
 
 func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	diagnostic := chatDiagnostic{
+		logger: s.opts.Logger, requestID: uuidV4(), start: time.Now(),
+		phase: "decode", route: "not_checked", model: "unvalidated", connectionID: "-",
+	}
+	defer func() {
+		if !diagnostic.ended && ctx.Err() != nil {
+			diagnostic.end("cancelled", "client_cancelled", nil)
+		}
+	}()
+
 	req, fault := decodeChat(w, r)
 	if fault != nil {
-		fault.write(w)
+		diagnostic.reject(w, fault)
 		return
 	}
+	diagnostic.phase, diagnostic.stream = "validate", req.Stream
 	model := req.Model
 	if model == "" {
 		model = s.opts.DefaultModel
 	}
 	if !s.supportsModel(model) {
-		newAPIError(http.StatusBadRequest, "unsupported_model", "The requested model is not supported.").write(w)
+		diagnostic.reject(w, newAPIError(http.StatusBadRequest, "unsupported_model", "The requested model is not supported."))
 		return
+	}
+	diagnostic.model = "extension_model"
+	if slices.Contains(defaultModels, model) {
+		diagnostic.model = model
 	}
 	effort := req.ReasoningEffort
 	if effort == "" {
@@ -414,23 +440,26 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		effort = "low"
 	case "low", "medium", "high", "xhigh":
 	default:
-		newAPIError(http.StatusBadRequest, "unsupported_reasoning_effort", "The requested reasoning_effort is not supported.").write(w)
+		diagnostic.reject(w, newAPIError(http.StatusBadRequest, "unsupported_reasoning_effort", "The requested reasoning_effort is not supported."))
 		return
 	}
 	history, fault := req.history()
 	if fault != nil {
-		fault.write(w)
+		diagnostic.reject(w, fault)
 		return
 	}
 
-	ctx := r.Context()
-	ext, run, fault := s.acquire(ctx)
+	diagnostic.phase = "queue"
+	queueStart := time.Now()
+	ext, run, fault := s.acquire(ctx, diagnostic.requestID)
+	diagnostic.queueTime = time.Since(queueStart)
 	if fault != nil {
 		if ctx.Err() == nil {
-			fault.write(w)
+			diagnostic.reject(w, fault)
 		}
 		return
 	}
+	diagnostic.connectionID = ext.id
 	abort := false
 	defer func() {
 		if abort {
@@ -439,10 +468,11 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			s.release(ext)
 		}
 	}()
+	diagnostic.phase = "extension_ready"
 	select {
 	case <-ext.ready:
 	case <-ext.ctx.Done():
-		extensionDisconnected.write(w)
+		diagnostic.reject(w, extensionDisconnected)
 		return
 	case <-ctx.Done():
 		return
@@ -455,35 +485,53 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	db, profileID := s.opts.DB, s.opts.ProfileID
 	targetURL := ""
+	diagnostic.phase, diagnostic.route = "checkpoint_lookup", "no_prefix"
+	if history.prefixHash != "" {
+		diagnostic.route = "storage_unavailable"
+	}
 	if db != nil && history.prefixHash != "" {
 		url, err := db.FindCheckpoint(ctx, profileID, namespace, history.prefixHash)
 		if err != nil {
+			diagnostic.route = "lookup_failed"
 			if ctx.Err() == nil {
-				checkpointError.write(w)
+				diagnostic.reject(w, checkpointError)
 			}
 			return
 		}
+		diagnostic.route = "checkpoint_miss"
 		if geminiConversationURL.MatchString(url) {
 			targetURL = url
+			diagnostic.route = "checkpoint_hit"
+		} else if url != "" {
+			diagnostic.route = "checkpoint_url_rejected"
 		}
 	}
 	if ctx.Err() != nil {
 		return
 	}
 	abort = true
+	diagnostic.phase = "prepare"
+	prepareStart := time.Now()
 	confirmedURL, fault := s.prepareChat(ctx, ext, run, targetURL)
+	diagnostic.prepareTime = time.Since(prepareStart)
 	if ctx.Err() != nil {
 		return
 	}
 	if fault != nil {
-		fault.write(w)
+		diagnostic.reject(w, fault)
 		return
 	}
 
 	resume := targetURL != "" && confirmedURL == targetURL
+	if resume {
+		diagnostic.route = "resume"
+	} else if targetURL != "" {
+		diagnostic.route = "fallback_full"
+	}
+	diagnostic.phase = "pack"
 	prepared, fault := history.prompt(resume)
 	if fault != nil {
-		fault.write(w)
+		diagnostic.reject(w, fault)
 		return
 	}
 	payload, _ := json.Marshal(chatTask{
@@ -491,20 +539,22 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		Prompt: prepared.text, Attachments: prepared.attachments, ConversationURL: confirmedURL,
 	})
 	if len(payload) > maxChatBytes {
-		newAPIError(http.StatusRequestEntityTooLarge, "request_too_large", "The serialized chat request exceeds 64 MiB.").write(w)
+		diagnostic.reject(w, newAPIError(http.StatusRequestEntityTooLarge, "request_too_large", "The serialized chat request exceeds 64 MiB."))
 		return
 	}
 	if ctx.Err() != nil {
 		return
 	}
 	if run.finished() {
-		run.prepareFailure().write(w)
+		diagnostic.phase = "prepare"
+		diagnostic.reject(w, run.prepareFailure())
 		return
 	}
 	if resume {
+		diagnostic.phase = "checkpoint_invalidate"
 		if err := db.ForgetCheckpoint(ctx, profileID, confirmedURL); err != nil {
 			if ctx.Err() == nil {
-				checkpointError.write(w)
+				diagnostic.reject(w, checkpointError)
 			}
 			return
 		}
@@ -512,14 +562,18 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if ctx.Err() != nil {
 		return
 	}
+	diagnostic.phase = "dispatch"
+	dispatchStart := time.Now()
 	writeCtx, cancel := context.WithTimeout(ext.ctx, wsWriteTimeout)
 	err := ext.conn.Write(writeCtx, websocket.MessageText, payload)
 	cancel()
 	if err != nil {
 		s.disconnect(ext)
-		extensionDisconnected.write(w)
+		diagnostic.reject(w, extensionDisconnected.withDiagnostic("chat_write_failed"))
 		return
 	}
+	s.opts.Logger.Printf("gateway event=chat_dispatched request_id=%s connection_id=%s route=%s history_messages=%d prompt_chars=%d attachments=%d dispatch_ms=%d",
+		run.id, ext.id, diagnostic.route, history.messageCount, prepared.logicalChars, len(prepared.attachments), time.Since(dispatchStart).Milliseconds())
 
 	reply := &chatReply{
 		w: w, stream: req.Stream, includeUsage: req.StreamOptions.IncludeUsage,
@@ -532,7 +586,12 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if db != nil {
 		reply.saveCheckpoint = func(ctx context.Context, url string, message chatOutput) *apiError {
 			fullHash, err := history.replyHash(message)
-			if err != nil || db.SaveCheckpoint(ctx, profileID, namespace, fullHash, url, model, effort) != nil {
+			if err != nil {
+				diagnostic.phase = "checkpoint_save"
+				return checkpointError.withDiagnostic("history_hash_failed")
+			}
+			if db.SaveCheckpoint(ctx, profileID, namespace, fullHash, url, model, effort) != nil {
+				diagnostic.phase = "checkpoint_save"
 				return checkpointError
 			}
 			return nil
@@ -541,8 +600,20 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if prepared.tools != nil {
 		reply.parser = &toolCallParser{protocol: prepared.tools}
 	}
+	diagnostic.phase, diagnostic.reply = "reply", reply
 	fault, abort = s.relayChat(ctx, ext, run, reply)
-	if fault != nil && ctx.Err() == nil {
-		reply.fail(fault)
+	if fault != nil {
+		if !fault.external && (fault.Code == "invalid_tool_call" || fault.Code == "tool_call_required") {
+			diagnostic.phase = "tool_parse"
+		}
+		diagnostic.end("error", "", fault)
+		if ctx.Err() == nil {
+			reply.fail(fault)
+		}
+	} else if reply.finishReason != "" {
+		diagnostic.end("success", reply.finishReason, nil)
+	} else if ctx.Err() == nil {
+		diagnostic.phase = "client_write"
+		diagnostic.end("error", "client_write_failed", nil)
 	}
 }
