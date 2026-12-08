@@ -19,6 +19,7 @@ type Run = {
   loadedAt?: number;
   lastNetworkId: number;
   candidates: Map<number, Capture>;
+  pending: Map<number, { transport: Transport; startedAt: number }>;
   capture?: Capture;
   failure?: { error: dom.GeminiError; at: number };
   stats: {
@@ -204,8 +205,17 @@ export default defineContentScript({
         requireAppPage(request.conversationUrl);
         await dom.submit(request.prompt, request.model, request.reasoningEffort, signal, () => {
           requireAppPage(request.conversationUrl);
-          run.submittedAt = performance.now();
-          if (attachments.length) deadline = run.submittedAt + REPLY_TIMEOUT;
+          const submittedAt = performance.now();
+          run.submittedAt = submittedAt;
+          for (const [id, entry] of run.pending) {
+            if (entry.startedAt >= submittedAt - 2_000) {
+              run.candidates.set(id, { transport: entry.transport });
+              if (id > run.lastNetworkId) run.lastNetworkId = id;
+              run.stats.accepted++;
+            }
+          }
+          run.pending.clear();
+          if (attachments.length) deadline = submittedAt + REPLY_TIMEOUT;
         }, attachments);
         const resumeUrl = request.conversationUrl === GEMINI_APP ? undefined : request.conversationUrl;
         await waitForReply(run, deadline, resumeUrl);
@@ -254,6 +264,7 @@ export default defineContentScript({
         if (data.phase === 'request') {
           run.stats.pending++;
           if (run.stats.pendingOffsets.length < 5) run.stats.pendingOffsets.push(Math.round(performance.now() - run.stats.createdAt));
+          if (Number.isFinite(data.startedAt)) run.pending.set(data.id, { transport: data.transport, startedAt: data.startedAt });
         }
         return;
       }
@@ -353,7 +364,7 @@ export default defineContentScript({
           }
           active = {
             requestId: message.requestId, port: connection, controller: new AbortController(),
-            reply: new ReplyBuffer(), lastNetworkId: 0, candidates: new Map(),
+            reply: new ReplyBuffer(), lastNetworkId: 0, candidates: new Map(), pending: new Map(),
             stats: {
               requests: 0, early: 0, accepted: 0, snapshots: 0, texts: 0, sent: 0,
               sawStop: false, earlyOffsetsMs: [], droppedSnapshots: 0, rejectedTexts: 0, ends: [],
