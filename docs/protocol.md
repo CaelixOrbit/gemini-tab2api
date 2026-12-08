@@ -156,22 +156,24 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 
 ## 5. 多轮会话路由与存储设计
 
-### 5.1 四元组统一路由协议
+### 5.1 三元组统一路由协议
 
-网页精确会话 URL（`https://gemini.google.com/app/<id>`）是可靠续聊的路由锚点。网关不存储聊天原文，而是统一使用四元组联合键 **`(profile_id, tools_hash, namespace_id, prefix_hash) → conversation_url`** 定位现有会话：
+网页精确会话 URL（`https://gemini.google.com/app/<id>`）是可靠续聊的路由锚点。网关不存储聊天原文，而是统一使用三元组联合键 **`(profile_id, namespace_id, prefix_hash) → conversation_url`** 定位现有会话：
 
 1. **联合定位键定义**：
    - **`profile_id`**：当前使用的受管浏览器 Profile 标识，确保账号级物理隔离。
-   - **`tools_hash`**：本轮传入 `tools` 列表（含 `tool_choice`）规范化序列化后的 SHA-256 哈希；无工具时固定为 `"none"`。**故意将模型与思考档位排除在路由键之外**，使对话中途切换模型或思考强度时能原地复用当前标签页直接增量续聊；而一旦工具列表增减则自动新开干净对话，杜绝旧对话残留工具定义引发调用幻觉。
    - **`namespace_id`**：从请求提取的客户端会话命名空间（`X-Gt2a-Session-Id` 记为 `"sid:<val>"`，`prompt_cache_key` 记为 `"pc:<val>"`，未传任何 ID 时统一归一化为空字符串 `""`），使无状态客户端与带 ID 客户端走完全同一套查询逻辑。
    - **`prefix_hash`**：本轮新增消息**之前**全部历史消息（含 `system` 设定、历史对话与工具调用/结果）序列化后的 64 位 SHA-256 哈希指纹。
 
 2. **匹配、内存并发锁定与标签页池生命周期**：
-   - **命中空闲会话（增量续聊）**：查询 `(profile_id, tools_hash, namespace_id, prefix_hash)` 命中状态为 `ready` 且未被内存锁占用的对话记录时，直接路由至对应的 `conversation_url` 并**仅发送新增增量消息**（若本轮模型或思考档位与上次不同，在页面原地切换后发送）。
+   - **命中空闲会话（增量续聊）**：查询 `(profile_id, namespace_id, prefix_hash)` 命中状态为 `ready` 且未被内存锁占用的对话记录时，直接路由至对应的 `conversation_url` 并**仅发送新增增量消息**（若本轮模型或思考档位与上次不同，在页面原地切换后发送）。
+   - **设置不参与定位**：`tools` 列表、`tool_choice`、模型和思考档位均不参与路由定位。仅修改这些设置不会触发自动新建会话。
    - **分支并存与并发隔离**：主 Agent 与并发子 Agent（如共享同一 `prompt_cache_key` 的多个 `explore` 任务）因历史消息前缀不同，各自生成独立的 `prefix_hash`，天然隔离到不同网页标签页互不干扰；用户在客户端修改历史消息时亦自动开启新分支且**绝不关闭或销毁同命名空间下的旧标签页**。
-   - **目标 URL 忙碌自动分叉**：并发互斥锁由 Go 网关在内存中维护（`map[string]bool`），粒度绑定在具体的 `conversation_url` 上。同一命名空间下的不同分支可在 `max_concurrency` 配额内完全并行执行；若极短时间内多个请求命中完全相同的四元组且目标 `conversation_url` 正被占用，后到请求自动跳过复用并**新开一个空白对话标签页并发执行**（仅当客户端通过 `X-Gt2a-Session-Id` 显式要求严格单会话锁时才返回 HTTP `409`）。
+   - **目标 URL 忙碌自动分叉**：并发互斥锁由 Go 网关在内存中维护（`map[string]bool`），粒度绑定在具体的 `conversation_url` 上。同一命名空间下的不同分支可在 `max_concurrency` 配额内完全并行执行；若极短时间内多个请求命中完全相同的三元组且目标 `conversation_url` 正被占用，后到请求自动跳过复用并**新开一个空白对话标签页并发执行**（仅当客户端通过 `X-Gt2a-Session-Id` 显式要求严格单会话锁时才返回 HTTP `409`）。
    - **可配置标签页池上限（LRU 淘汰与恢复）**：单 Profile 活跃浏览器标签页上限由 `config.json` 中的 `max_warm_tabs` 控制（默认 `8`，可在桌面 GUI 面板中随时调整并热生效）。当需要新开对话且活跃标签页达到上限时，按 LRU 策略自动关闭最久未活动的**空闲**标签页以释放内存；因 `conversation_url` 仍持久化在 SQLite 中（保留 `7` 天自动过期清理），后续若再次命中该分支，在池中重新导航打开该 URL 即可无缝恢复。
-   - **指针原子推进**：本轮请求成功完成后，在短事务内将 `(profile_id, tools_hash, namespace_id, new_full_hash)` 指向该 `conversation_url`（其中 `new_full_hash` 为包含本轮新发消息与模型回复的完整历史哈希）。
+   - **指针原子推进**：本轮请求成功完成后，在短事务内将 `(profile_id, namespace_id, new_full_hash)` 指向该 `conversation_url`（其中 `new_full_hash` 为包含本轮新发消息与模型回复的完整历史哈希）。
+
+3. **当轮工具调用校验**：启用工具时，网关在向客户端输出 `tool_calls` 前，按 4.3 用本轮 `tools` 和 `tool_choice` 确定的允许列表校验模型本轮可见正文中的调用。若工具名不在允许列表内，拒绝工具块并报 `invalid_tool_call`，不将其作为 `tool_calls` 下发，也不推进成功路由指针。历史工具调用不受本轮允许列表约束；未启用工具时仍按 4.3，不解析回复中的工具块。
 
 ### 5.2 SQLite 数据库结构（`state.sqlite3`）
 
@@ -188,7 +190,7 @@ PRAGMA busy_timeout = 5000;
 | 表名 | 核心字段与索引说明 |
 | :--- | :--- |
 | `conversations` | `conversation_id` (PK), `profile_id`, `conversation_url`, `model`, `effort`, `state` (`ready`/`retired`), `created_at`, `updated_at`。建 `UNIQUE(profile_id, conversation_url)`。 |
-| `route_pointers` | `(profile_id, tools_hash, namespace_id, prefix_hash)` 联合主键，`conversation_id` (FK), `previous_tool_call_ids_json`, `updated_at`。仅存哈希指纹与 URL 映射，不存聊天原文，启动/空闲时自动清理超过 `7` 天的过期记录。 |
+| `route_pointers` | `(profile_id, namespace_id, prefix_hash)` 联合主键，`conversation_id` (FK), `previous_tool_call_ids_json`, `updated_at`。仅存哈希指纹与 URL 映射，不存聊天原文，启动/空闲时自动清理超过 `7` 天的过期记录。 |
 | `request_log` | `request_id` (PK), `model`, `effort`, `stream`, `http_status`, `error_code`, `duration_ms`, `created_at`。仅存脱敏统计摘要供 GUI 面板查看，定期清理超过 `request_log_retention_days` 的记录。 |
 
 ### 5.3 静态配置文件（`config.json`）
