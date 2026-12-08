@@ -10,8 +10,8 @@ import (
 )
 
 const (
-	maxCompactToolTurns = 8
-	maxCompactToolChars = 30_000
+	maxCompactToolTurns = 16
+	maxCompactToolChars = 196_000
 )
 
 type promptToolDefinition struct {
