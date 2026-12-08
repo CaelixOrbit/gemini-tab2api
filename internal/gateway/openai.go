@@ -2,9 +2,12 @@ package gateway
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -16,7 +19,10 @@ import (
 	"github.com/coder/websocket"
 )
 
-const maxRequestBytes = 64 << 20
+const (
+	maxRequestBytes      = 64 << 20
+	maxInlinePromptChars = 128_000
+)
 
 var defaultModels = []string{"gemini-4-neon", "gemini-4-hydrogen"}
 
@@ -159,15 +165,24 @@ func decodeChat(w http.ResponseWriter, r *http.Request) (*chatRequest, *apiError
 	return req, nil
 }
 
-func (req *chatRequest) prompt() (string, *toolProtocol, []attachment, *apiError) {
+type preparedPrompt struct {
+	text         string
+	tools        *toolProtocol
+	attachments  []attachment
+	logicalChars int
+}
+
+func (req *chatRequest) prompt() (preparedPrompt, *apiError) {
 	var messages []chatMessage
 	if json.Unmarshal(req.Messages, &messages) != nil || len(messages) == 0 {
-		return "", nil, nil, invalidMessages
+		return preparedPrompt{}, invalidMessages
 	}
-	lastAssistant := -1
+	lastAssistant, userTurns := -1, 0
 	for i, msg := range messages {
 		if msg.Role == "assistant" {
 			lastAssistant = i
+		} else if msg.Role == "user" {
+			userTurns++
 		}
 	}
 	var attachments []attachment
@@ -177,10 +192,10 @@ func (req *chatRequest) prompt() (string, *toolProtocol, []attachment, *apiError
 		switch msg.Role {
 		case "system", "developer", "user", "assistant", "tool":
 		default:
-			return "", nil, nil, invalidMessages
+			return preparedPrompt{}, invalidMessages
 		}
 		if len(msg.ToolCalls) > 0 && msg.Role != "assistant" {
-			return "", nil, nil, invalidMessages
+			return preparedPrompt{}, invalidMessages
 		}
 		if i > 0 {
 			prompt.WriteByte('\n')
@@ -188,7 +203,7 @@ func (req *chatRequest) prompt() (string, *toolProtocol, []attachment, *apiError
 		prompt.WriteString(`<message role="` + xmlAttribute(msg.Role) + `"`)
 		if msg.Role == "tool" {
 			if msg.ToolCallID == "" {
-				return "", nil, nil, invalidMessages
+				return preparedPrompt{}, invalidMessages
 			}
 			prompt.WriteString(` call_id="` + xmlAttribute(msg.ToolCallID) + `"`)
 		}
@@ -201,12 +216,12 @@ func (req *chatRequest) prompt() (string, *toolProtocol, []attachment, *apiError
 			}
 			text, fault := msg.text(latest)
 			if fault != nil {
-				return "", nil, nil, fault
+				return preparedPrompt{}, fault
 			}
 			prompt.WriteString(xmlCdata(text))
 		}
 		if len(msg.ToolCalls) > 0 && !writeToolHistory(&prompt, msg.ToolCalls) {
-			return "", nil, nil, invalidMessages
+			return preparedPrompt{}, invalidMessages
 		}
 		prompt.WriteString("</message>")
 	}
@@ -214,17 +229,49 @@ func (req *chatRequest) prompt() (string, *toolProtocol, []attachment, *apiError
 
 	tools, fault := req.toolProtocol()
 	if fault != nil {
-		return "", nil, nil, fault
+		return preparedPrompt{}, fault
 	}
+	var functions, rules string
 	if tools != nil {
 		definitions, err := json.Marshal(tools.functions)
 		if err != nil {
-			return "", nil, nil, invalidTools
+			return preparedPrompt{}, invalidTools
 		}
-		prompt.WriteString("\n\n<functions>" + xmlCdata(string(definitions)) + "</functions>\n\n")
-		prompt.WriteString(tools.instructions())
+		functions = "\n\n<functions>" + xmlCdata(string(definitions)) + "</functions>"
+		rules = "\n\n" + tools.instructions()
 	}
-	return prompt.String(), tools, attachments, nil
+	prompt.WriteString(functions)
+	contextText := prompt.String()
+	ruleChars := utf8.RuneCountInString(rules)
+	prepared := preparedPrompt{
+		tools: tools, attachments: attachments,
+		logicalChars: utf8.RuneCountInString(contextText) + ruleChars,
+	}
+	if prepared.logicalChars <= maxInlinePromptChars {
+		prepared.text = contextText + rules
+		return prepared, nil
+	}
+	if len(attachments) >= maxAttachments {
+		message := fmt.Sprintf("长文本转文件需要保留一个附件槽位，最多支持 %d 个用户附件。", maxAttachments-1)
+		return preparedPrompt{}, newAPIError(http.StatusBadRequest, "invalid_attachment", message)
+	}
+
+	contents := []byte(contextText)
+	hash := sha256.Sum256(contents)
+	names := make(attachmentNames, len(attachments)+1)
+	for _, item := range attachments {
+		names[strings.ToLower(item.Filename)] = 2
+	}
+	filename := names.unique(fmt.Sprintf("gt2a_context_t%02d_%x.txt", userTurns, hash[:3]))
+	prepared.attachments = append(attachments, attachment{
+		Filename: filename, MIMEType: "text/plain", Base64: base64.StdEncoding.EncodeToString(contents),
+	})
+	intro := fmt.Sprintf("The conversation history and available <functions> are provided in the attached file `%s`. Read it carefully and respond to the latest turn.", filename)
+	if tools != nil && utf8.RuneCountInString(intro)+utf8.RuneCountInString(functions)+ruleChars <= maxInlinePromptChars {
+		intro += functions
+	}
+	prepared.text = intro + rules
+	return prepared, nil
 }
 
 func (msg chatMessage) text(attachments *[]attachment) (string, *apiError) {
@@ -316,7 +363,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		newAPIError(http.StatusBadRequest, "unsupported_reasoning_effort", "The requested reasoning_effort is not supported.").write(w)
 		return
 	}
-	prompt, tools, attachments, fault := req.prompt()
+	prepared, fault := req.prompt()
 	if fault != nil {
 		fault.write(w)
 		return
@@ -345,7 +392,8 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	payload, _ := json.Marshal(chatTask{
-		Type: "gw:chat_request", RequestID: run.id, Model: model, ReasoningEffort: effort, Prompt: prompt, Attachments: attachments,
+		Type: "gw:chat_request", RequestID: run.id, Model: model, ReasoningEffort: effort,
+		Prompt: prepared.text, Attachments: prepared.attachments,
 	})
 	if len(payload) > maxChatBytes {
 		newAPIError(http.StatusRequestEntityTooLarge, "request_too_large", "The serialized chat request exceeds 64 MiB.").write(w)
@@ -365,11 +413,11 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	reply := &chatReply{
 		w: w, stream: req.Stream, includeUsage: req.StreamOptions.IncludeUsage,
-		promptTokens: estimateTokens(utf8.RuneCountInString(prompt)),
+		promptTokens: estimateTokens(prepared.logicalChars),
 		response:     chatResponse{ID: "chatcmpl-" + run.id, Created: time.Now().Unix(), Model: model},
 	}
-	if tools != nil {
-		reply.parser = &toolCallParser{protocol: tools}
+	if prepared.tools != nil {
+		reply.parser = &toolCallParser{protocol: prepared.tools}
 	}
 	fault, abort = s.relayChat(r.Context(), ext, run, reply)
 	if abort {
