@@ -147,7 +147,7 @@ func (p *toolProtocol) instructions(tags toolBlockTags) string {
 	}
 	return rules + `
 Emit tool calls only in the visible reply, never in thinking or reasoning content. Use only function and parameter names declared in <functions>. Do not execute the tools or invent results.
-When calling tools, output one block with one <call> per invocation. You may write normal text before the block. Use the exact tags ` + tags.open + ` and ` + tags.close + `, each on its own line starting at the beginning of the line. Do not use the fixed history tags, invent a different tag, or add call IDs or Markdown fences. If no call is needed and calls are optional, reply normally without a block.
+When calling tools, output one block with one <call> per invocation. Use the exact tags ` + tags.open + ` and ` + tags.close + `, each on its own line starting at the beginning of the line. Do not use the fixed history tags, invent a different tag, or add call IDs or Markdown fences. If no call is needed and calls are optional, reply normally without a block.
 Use one <arg> per argument. Set type to exactly "string" or "json"; no other type values are allowed. For type="string", put the raw string in CDATA: preserve real newlines, quotes and backslashes without JSON escaping. For type="json", put a valid JSON value in CDATA. Replace literal ]]> with ]]]]><![CDATA[> and use XML entities for special characters in parameter names.
 
 Example:
