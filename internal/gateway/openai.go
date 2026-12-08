@@ -28,7 +28,7 @@ const (
 	maxInlinePromptChars = 128_000
 )
 
-var defaultModels = []string{"gemini-4-neon", "gemini-4-hydrogen"}
+var defaultModels = []string{"gemini-4-neon", "gemini-4-hydrogen", "gemini-auto"}
 
 type apiError struct {
 	Message string `json:"message"`

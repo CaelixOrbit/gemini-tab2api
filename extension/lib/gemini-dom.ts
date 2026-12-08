@@ -16,8 +16,9 @@ const CURRENT_MODE = /(?:当前(?:模式|模型)(?:为|是)?|\bcurrent (?:mode|m
 const MODE_LABEL = /^(?:(?:Gemini )?4 )?(Hydrogen|Neon|Carbon|Auto|自动)(?: (.+))?$/i;
 const EFFORT_MENU = /^(?:思考(?:等级|级别)|(?:thinking|reasoning) (?:levels?|effort))(?=$|[\s:：–—-])/i;
 const MODELS = {
-  'gemini-4-hydrogen': { id: 'bard-mode-option-56fdd199312815e2', name: 'hydrogen', label: /(?:^Hydrogen\b|\b4 Hydrogen\b)/i },
-  'gemini-4-neon': { id: 'bard-mode-option-e6fa609c3fa255c0', name: 'neon', label: /(?:^Neon\b|\b4 Neon\b)/i },
+  'gemini-4-hydrogen': { id: 'bard-mode-option-56fdd199312815e2', name: 'hydrogen', label: /(?:^Hydrogen\b|\b4 Hydrogen\b)/i, effort: true },
+  'gemini-4-neon': { id: 'bard-mode-option-e6fa609c3fa255c0', name: 'neon', label: /(?:^Neon\b|\b4 Neon\b)/i, effort: true },
+  'gemini-auto': { id: '', name: 'auto', label: /^(?:Auto|自动)/i, effort: false },
 } as const;
 const EFFORTS = {
   low: /^(?:low|低)(?=$|[\s:：、–—-])/i,
@@ -199,12 +200,15 @@ const radios = (button: HTMLElement) => visible('[role="menuitemradio"]', menuSc
 
 function modelOption(button: HTMLElement, model: Model): HTMLElement | undefined {
   const items = radios(button);
-  const byId = items.filter((item) => item.getAttribute('data-test-id') === model.id);
-  if (byId.length) return only(byId);
+  if (model.id) {
+    const byId = items.filter((item) => item.getAttribute('data-test-id') === model.id);
+    if (byId.length) return only(byId);
+  }
   return only(items.filter((item) => {
     const names = labels(item);
-    return names.some((label) => model.label.test(label)) &&
-      !names.some((label) => /\b(?:auto|carbon|upgrade)\b|自动|升级/i.test(label));
+    if (!names.some((label) => model.label.test(label))) return false;
+    if (!model.effort) return true;
+    return !names.some((label) => /\b(?:auto|carbon|upgrade)\b|自动|升级/i.test(label));
   }));
 }
 
@@ -259,15 +263,18 @@ async function choose(
 
 async function selectModel(modelId: string, effortId: string, signal: AbortSignal): Promise<void> {
   const modelKey = MODEL_IDS.find((id) => id === modelId);
-  const effort = EFFORT_IDS.find((id) => id === effortId);
   const modelError = new GeminiError('unsupported_model', 'The requested Gemini model is unavailable.', 400);
   const effortError = new GeminiError('unsupported_reasoning_effort', 'The requested Gemini thinking level is unavailable.', 400);
   if (!modelKey) throw modelError;
-  if (!effort) throw effortError;
   const model = MODELS[modelKey];
+  const effort = EFFORT_IDS.find((id) => id === effortId);
+  if (model.effort && !effort) throw effortError;
   const button = await waitFor(modeButton, 12_000, signal, uiError('The Gemini model picker is unavailable.'));
   const current = capsule(button);
-  if (current?.model === model.name && current.suffix && EFFORTS[effort].exec(current.suffix)?.[0] === current.suffix) return;
+  if (current?.model === model.name) {
+    if (!model.effort) return;
+    if (effort && current.suffix && EFFORTS[effort].exec(current.suffix)?.[0] === current.suffix) return;
+  }
 
   await withModeMenu(async () => {
     const revealMain = () => expand(modeButton, signal);
@@ -276,6 +283,7 @@ async function selectModel(modelId: string, effortId: string, signal: AbortSigna
       if (main && expanded(main)) return modelOption(main, model);
     };
     await choose(revealMain, readModel, () => closed(modeButton()), signal, modelError);
+    if (!model.effort || !effort) return;
 
     await choose(async () => {
       await revealMain();

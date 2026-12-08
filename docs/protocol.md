@@ -91,7 +91,7 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
    - **账号限制**：若导航至 `https://myaccount.google.com/restrictions/...`，触发受限闩锁，清空队列并拒绝新请求（`gemini_account_restricted`, 403），引导用户在可见窗口中处理。
 2. **模型与思考档位按需选择**：
    - 先读取当前页面模型胶囊显示的模型与思考档位状态，**若已与目标模型及档位一致，直接跳过下拉菜单操作**。
-   - 仅在需要切换时展开 `bard-mode-menu-button` 菜单，通过 `data-test-id` 或名称选中目标模型与思考档位并确认 `aria-checked="true"`。若页面无此选项则返回错误，绝不静默降级为 Auto。
+   - 仅在需要切换时展开 `bard-mode-menu-button` 菜单，通过 `data-test-id` 或名称选中目标模型与思考档位并确认 `aria-checked="true"`。显式请求 `gemini-auto` 时按名称选择 Auto 模型并跳过思考档位子菜单；除该显式请求外，若页面无目标档位选项则返回错误，绝不静默降级为 Auto。
 3. **附件上传**：
    - 定位 `.ql-editor[contenteditable]` 所属输入区的上传组件与隐藏 `<input type="file">`（若分离为媒体与文档双控件，则按 MIME 自动分流）。
    - 通过 `DataTransfer` 挂载 `File` 列表并触发 `input` 与 `change` 事件，轮询核验预览卡片数量、文件名及缩略图就绪且无 loading 指示器（超时 `60 s`）。
@@ -283,7 +283,7 @@ stopped ──(启动登录/配置)──► login_visible ──(检测到 acce
 
 ### 7.1 端点列表与支持模型
 
-- **`GET /v1/models`**：支持动态账号能力缓存与静态兜底。若浏览器已完成登录探测且上报了 `availableModels`，则返回当前账号实际可用的模型列表；未启动时返回内置静态桥接模型列表（如 `gemini-4-hydrogen`、`gemini-4-neon`）。
+- **`GET /v1/models`**：支持动态账号能力缓存与静态兜底。若浏览器已完成登录探测且上报了 `availableModels`，则返回当前账号实际可用的模型列表；未启动时返回内置静态桥接模型列表（`gemini-4-hydrogen`、`gemini-4-neon`、`gemini-auto`）。`gemini-auto` 对应网页版 Auto 模式，不操作思考档位子菜单，请求中的 `reasoning_effort` 对该模型被忽略。
 - **`POST /v1/chat/completions`**：
   - **支持参数**：`messages`（`system` / `developer` / `user` / `assistant` / `tool`）、`model`、`reasoning_effort`（`none` / `minimal` / `low` / `medium` / `high` / `xhigh`，其中 `none`/`minimal` 映射至最低可用思考档位）、`stream`、`stream_options.include_usage`、`tools`、`tool_choice`、`parallel_tool_calls`、`prompt_cache_key`。
   - **兼容忽略参数**：`max_tokens`、`max_completion_tokens`、`stop`、`temperature`、`top_p`、`presence_penalty`、`frequency_penalty`、`seed`、`user`（解析通过但不中断请求，避免主流 Agent SDK 因默认携带长度或停止词参数而报错）。
