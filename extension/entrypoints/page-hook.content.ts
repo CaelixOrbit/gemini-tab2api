@@ -1,6 +1,18 @@
 import { processSessionUrl, ProcessSessionDecoder } from '../lib/process-session';
 import { isSuccess, NET_SOURCE, type EndReason, type NetMessage, type Transport } from '../lib/protocol';
 
+type SkipReason = 'urlMismatch' | 'nonTextResponseType';
+type SkippedRpc = { method: string; origin: string; pathname: string };
+
+function skippedRpc(method: string, input: string | URL): SkippedRpc | undefined {
+  try {
+    const url = new URL(input, location.href);
+    if ((url.protocol === 'https:' || url.protocol === 'http:') && /processSession|StreamGenerate|BardFrontendService/i.test(url.href)) {
+      return { method: String(method).toUpperCase(), origin: url.origin, pathname: url.pathname };
+    }
+  } catch {}
+}
+
 function errorReason(error: unknown): EndReason {
   return error instanceof DOMException && error.name === 'AbortError' ? 'abort' : 'error';
 }
@@ -9,7 +21,7 @@ async function watchResponse(response: Response, capture: Capture) {
   const { status } = response;
   try {
     if (response.url && !processSessionUrl(response.url)) {
-      capture.end('error', status);
+      capture.end('error', status, 'urlMismatch');
       return;
     }
     if (isSuccess(status)) {
@@ -36,7 +48,7 @@ async function watchResponse(response: Response, capture: Capture) {
 
 type Capture = {
   push(chunk: string): void;
-  end(reason: EndReason, httpStatus?: number): void;
+  end(reason: EndReason, httpStatus?: number, skipReason?: SkipReason): void;
 };
 
 export default defineContentScript({
@@ -51,13 +63,26 @@ export default defineContentScript({
     function track(transport: Transport): Capture {
       const base = { source: NET_SOURCE, endpoint: 'process_session', id: ++sequence, transport } as const;
       const decoder = new ProcessSessionDecoder();
+      let chunks = 0;
+      let bytes = 0;
+      let snapshots = 0;
       post({ ...base, phase: 'request', startedAt: performance.now() });
       return {
         push(chunk) {
-          for (const text of decoder.push(chunk)) post({ ...base, phase: 'snapshot', text });
+          if (!chunk) return;
+          chunks++;
+          bytes += chunk.length;
+          for (const text of decoder.push(chunk)) {
+            post({ ...base, phase: 'snapshot', text });
+            snapshots++;
+          }
         },
-        end(reason, httpStatus) {
+        end(reason, httpStatus, skipReason) {
           post({ ...base, phase: 'end', reason, ...(httpStatus === undefined ? {} : { httpStatus }) });
+          console.info('[gt2a:hook] stream_end', {
+            id: base.id, transport, reason, httpStatus, chunks, bytes, snapshots, decodeStats: decoder.stats,
+            ...(skipReason ? { skipReason } : {}),
+          });
         },
       };
     }
@@ -68,13 +93,16 @@ export default defineContentScript({
       const [input, init] = args;
       const request = input instanceof Request ? input : undefined;
       const method = init?.method ?? request?.method ?? 'GET';
-      if (typeof method === 'string' && method.toUpperCase() === 'GET' &&
-          processSessionUrl(request ? request.url : input as string | URL)) {
+      const url = request ? request.url : input as string | URL;
+      if (typeof method === 'string' && method.toUpperCase() === 'GET' && processSessionUrl(url)) {
         const capture = track('fetch');
         void result.then(
           (response) => watchResponse(response, capture),
           (error: unknown) => capture.end(errorReason(error)),
         );
+      } else {
+        const skipped = skippedRpc(method, url);
+        if (skipped) console.info('[gt2a:hook] skipped', { transport: 'fetch', ...skipped });
       }
       return result;
     };
@@ -82,22 +110,37 @@ export default defineContentScript({
     const xhr = XMLHttpRequest.prototype;
     const open = xhr.open;
     const send = xhr.send;
-    const matches = new WeakMap<XMLHttpRequest, { url: URL; cancel?: () => void }>();
+    const requests = new WeakMap<XMLHttpRequest, { skipped?: SkippedRpc; cancel?: () => void }>();
     xhr.open = function (method, url, ...rest: [boolean?, (string | null)?, (string | null)?]) {
       Reflect.apply(open, this, [method, url, ...rest]);
-      matches.get(this)?.cancel?.();
-      const match = method.toUpperCase() === 'GET' && processSessionUrl(url);
-      if (match) matches.set(this, { url: match });
-      else matches.delete(this);
+      requests.get(this)?.cancel?.();
+      if (method.toUpperCase() === 'GET' && processSessionUrl(url)) requests.set(this, {});
+      else {
+        const skipped = skippedRpc(method, url);
+        if (skipped) requests.set(this, { skipped });
+        else requests.delete(this);
+      }
     };
     xhr.send = function (...args: Parameters<typeof send>) {
-      const match = matches.get(this);
-      if (!match || match.cancel) return Reflect.apply(send, this, args);
+      const request = requests.get(this);
+      if (!request || request.skipped || request.cancel) {
+        const result = Reflect.apply(send, this, args);
+        if (request?.skipped) console.info('[gt2a:hook] skipped', { transport: 'xhr', ...request.skipped });
+        return result;
+      }
       const capture = track('xhr');
       let offset = 0;
+      let skipReason: SkipReason | undefined;
       const read = () => {
-        if (!isSuccess(this.status) || (this.responseType !== '' && this.responseType !== 'text')) return;
-        if (this.responseURL && !processSessionUrl(this.responseURL)) return;
+        if (!isSuccess(this.status)) return;
+        if (this.responseType !== '' && this.responseType !== 'text') {
+          skipReason = 'nonTextResponseType';
+          return;
+        }
+        if (this.responseURL && !processSessionUrl(this.responseURL)) {
+          skipReason = 'urlMismatch';
+          return;
+        }
         const text = this.responseText;
         capture.push(text.slice(offset));
         offset = text.length;
@@ -105,15 +148,15 @@ export default defineContentScript({
       const finish = (reason: EndReason) => {
         this.removeEventListener('progress', read);
         for (const event of ends) this.removeEventListener(event, end);
-        match.cancel = undefined;
-        capture.end(reason, this.status || undefined);
+        request.cancel = undefined;
+        capture.end(reason, this.status || undefined, skipReason);
       };
       const ends = ['load', 'error', 'abort', 'timeout'] as const;
       const end = (event: Event) => {
         if (event.type === 'load') read();
         finish(event.type as EndReason);
       };
-      match.cancel = () => finish('abort');
+      request.cancel = () => finish('abort');
       this.addEventListener('progress', read);
       for (const event of ends) this.addEventListener(event, end);
       try {

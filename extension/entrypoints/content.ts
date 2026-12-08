@@ -4,7 +4,7 @@ import { isReplyText } from '../lib/process-session';
 import { ReplyBuffer } from '../lib/reply-buffer';
 import {
   GEMINI_APP, GEMINI_CONVERSATION, isGeminiApp, isSuccess, NET_SOURCE, quotaStreamError, TAB_PORT,
-  type FromTab, type NetMessage, type QuotaStatus, type RunChat, type Terminal, type ToTab, type Transport,
+  type EndReason, type FromTab, type NetMessage, type QuotaStatus, type RunChat, type Terminal, type ToTab, type Transport,
 } from '../lib/protocol';
 
 type Port = Browser.runtime.Port;
@@ -21,7 +21,19 @@ type Run = {
   candidates: Map<number, Capture>;
   capture?: Capture;
   failure?: { error: dom.GeminiError; at: number };
-  stats: { requests: number; early: number; accepted: number; snapshots: number; texts: number; sent: number };
+  stats: {
+    requests: number;
+    early: number;
+    accepted: number;
+    snapshots: number;
+    texts: number;
+    sent: number;
+    sawStop: boolean;
+    earlyOffsetsMs: number[];
+    droppedSnapshots: number;
+    rejectedTexts: number;
+    ends: { reason: EndReason; httpStatus?: number }[];
+  };
 };
 
 const REPLY_TIMEOUT = 300_000;
@@ -48,7 +60,6 @@ function requireAppPage(expected: string) {
 
 async function waitForReply(run: Run, deadline: number, conversationUrl?: string): Promise<void> {
   const signal = run.controller.signal;
-  let sawStop = false;
   let idleSince: number | undefined;
   while (performance.now() < deadline) {
     signal.throwIfAborted();
@@ -56,18 +67,18 @@ async function waitForReply(run: Run, deadline: number, conversationUrl?: string
     else if (dom.hasLoginPrompt()) throw dom.loginError();
     const now = performance.now();
     const generating = dom.isGenerating();
+    if (generating) run.stats.sawStop = true;
     if (run.failure && (run.capture || (!generating && now - run.failure.at >= UNCONFIRMED_FAILURE_GRACE))) {
       throw run.failure.error;
     }
     if (generating) {
-      sawStop = true;
       idleSince = undefined;
     } else if (dom.isLoggedIn()) {
       idleSince ??= now;
     } else {
       idleSince = undefined;
     }
-    const completionAt = sawStop ? idleSince : run.loadedAt;
+    const completionAt = run.stats.sawStop ? idleSince : run.loadedAt;
     if (idleSince !== undefined && run.snapshotAt !== undefined && completionAt !== undefined &&
         now - Math.max(idleSince, run.snapshotAt, completionAt) >= IDLE_STABILITY) return;
     await dom.delay(100);
@@ -218,13 +229,12 @@ export default defineContentScript({
       active = undefined;
       console.info('[gt2a] chat', {
         id: requestId.slice(0, 8),
-        requests: run.stats.requests,
-        early: run.stats.early,
-        accepted: run.stats.accepted,
-        snapshots: run.stats.snapshots,
-        texts: run.stats.texts,
-        sent: run.stats.sent,
+        ...run.stats,
         terminal: terminal.type,
+        ...(terminal.type === 'ext:stream_error' ? { code: terminal.code } : {}),
+        loggedIn: dom.isLoggedIn(),
+        generating: dom.isGenerating(),
+        urlPath: location.pathname,
       });
       send({ type: 'tab:event', event: terminal }, run.port);
       reportReady();
@@ -239,7 +249,10 @@ export default defineContentScript({
           !Number.isSafeInteger(data.id) || data.id <= 0 || (data.transport !== 'fetch' && data.transport !== 'xhr')) return;
       if (data.phase === 'request') {
         run.stats.requests++;
-        if (Number.isFinite(data.startedAt) && data.startedAt < run.submittedAt) run.stats.early++;
+        if (Number.isFinite(data.startedAt) && data.startedAt < run.submittedAt) {
+          run.stats.early++;
+          if (run.stats.earlyOffsetsMs.length < 5) run.stats.earlyOffsetsMs.push(Math.round(data.startedAt - run.submittedAt));
+        }
         if (!run.capture && Number.isFinite(data.startedAt) && data.startedAt >= run.submittedAt && data.id > run.lastNetworkId) {
           run.lastNetworkId = data.id;
           run.candidates.set(data.id, { transport: data.transport });
@@ -249,7 +262,10 @@ export default defineContentScript({
         return;
       }
       const capture = run.candidates.get(data.id);
-      if (!capture || capture.transport !== data.transport || capture.ended || (run.capture && run.capture !== capture)) return;
+      if (!capture || capture.transport !== data.transport || capture.ended || (run.capture && run.capture !== capture)) {
+        if (data.phase === 'snapshot') run.stats.droppedSnapshots++;
+        return;
+      }
       if (data.phase === 'snapshot' && typeof data.text === 'string') {
         run.stats.snapshots++;
         if (isReplyText(data.text)) {
@@ -259,10 +275,14 @@ export default defineContentScript({
           const previous = run.reply.text;
           delta(run, run.reply.push(data.text));
           if (run.reply.text !== previous) run.snapshotAt = performance.now();
-        }
+        } else run.stats.rejectedTexts++;
       } else if (data.phase === 'end') {
         capture.ended = true;
         run.candidates.delete(data.id);
+        const { reason, httpStatus } = data;
+        if (run.stats.ends.length < 5 && (reason === 'load' || reason === 'error' || reason === 'abort' || reason === 'timeout')) {
+          run.stats.ends.push({ reason, httpStatus: Number.isInteger(httpStatus) ? httpStatus : undefined });
+        }
         if (!run.capture) return;
         if (data.httpStatus === undefined || isSuccess(data.httpStatus)) {
           if (data.reason === 'abort') return;
@@ -316,7 +336,10 @@ export default defineContentScript({
           active = {
             requestId: message.requestId, port: connection, controller: new AbortController(),
             reply: new ReplyBuffer(), lastNetworkId: 0, candidates: new Map(),
-            stats: { requests: 0, early: 0, accepted: 0, snapshots: 0, texts: 0, sent: 0 },
+            stats: {
+              requests: 0, early: 0, accepted: 0, snapshots: 0, texts: 0, sent: 0,
+              sawStop: false, earlyOffsetsMs: [], droppedSnapshots: 0, rejectedTexts: 0, ends: [],
+            },
           };
           void chat(active, message);
         }

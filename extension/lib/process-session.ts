@@ -4,6 +4,16 @@ const TEXT_PATH = [2, 7, 1, 4, 4, 5, 2, 1];
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 type Cursor = { offset: number };
+type DecodeStats = {
+  tokens: number;
+  tooLong: number;
+  badBase64: number;
+  noLeaf: number;
+  badUtf8: number;
+  emptyText: number;
+  filteredControl: number;
+  matched: number;
+};
 
 export function processSessionUrl(input: string | URL): URL | undefined {
   try {
@@ -14,8 +24,13 @@ export function processSessionUrl(input: string | URL): URL | undefined {
   }
 }
 
+function replyTextRejection(text: string): 'emptyText' | 'filteredControl' | undefined {
+  if (!/\S/u.test(text)) return 'emptyText';
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)) return 'filteredControl';
+}
+
 export function isReplyText(text: string): boolean {
-  return /\S/u.test(text) && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text);
+  return replyTextRejection(text) === undefined;
 }
 
 function uint32(bytes: Uint8Array, cursor: Cursor): number | undefined {
@@ -56,22 +71,34 @@ function fields(bytes: Uint8Array, field: number): Uint8Array[] {
   return matches;
 }
 
-function snapshots(token: string): string[] {
+function snapshots(token: string, stats: DecodeStats): string[] {
   let bytes: Uint8Array;
   try {
     if (token.includes('\\')) token = JSON.parse(`"${token}"`);
-    if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(token)) return [];
+    if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(token)) {
+      stats.badBase64++;
+      return [];
+    }
     const binary = atob(token.replaceAll('-', '+').replaceAll('_', '/'));
     bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
   } catch {
+    stats.badBase64++;
     return [];
   }
   const leaves = TEXT_PATH.reduce((level, field) => level.flatMap((parent) => fields(parent, field)), [bytes]);
+  if (leaves.length === 0) stats.noLeaf++;
   return leaves.flatMap((leaf) => {
     try {
       const text = utf8.decode(leaf);
-      return isReplyText(text) ? [text] : [];
+      const rejection = replyTextRejection(text);
+      if (rejection) {
+        stats[rejection]++;
+        return [];
+      }
+      stats.matched++;
+      return [text];
     } catch {
+      stats.badUtf8++;
       return [];
     }
   });
@@ -82,6 +109,13 @@ export class ProcessSessionDecoder {
   #escaped = false;
   #size = 0;
   #pieces: string[] = [];
+  #stats: DecodeStats = {
+    tokens: 0, tooLong: 0, badBase64: 0, noLeaf: 0, badUtf8: 0, emptyText: 0, filteredControl: 0, matched: 0,
+  };
+
+  get stats(): Readonly<DecodeStats> {
+    return { ...this.#stats };
+  }
 
   push(chunk: string): string[] {
     const texts: string[] = [];
@@ -99,8 +133,9 @@ export class ProcessSessionDecoder {
         this.#escaped = true;
       } else if (char === '"') {
         this.#append(chunk, start, i);
+        this.#stats.tokens++;
         if (this.#size <= MAX_TOKEN) {
-          for (const text of snapshots(this.#pieces.join(''))) texts.push(text);
+          for (const text of snapshots(this.#pieces.join(''), this.#stats)) texts.push(text);
         }
         this.#quoted = false;
         this.#size = 0;
@@ -114,7 +149,9 @@ export class ProcessSessionDecoder {
   #append(chunk: string, start: number, end: number) {
     if (start === end || this.#size > MAX_TOKEN) return;
     this.#size += end - start;
-    if (this.#size > MAX_TOKEN) this.#pieces = [];
-    else this.#pieces.push(chunk.slice(start, end));
+    if (this.#size > MAX_TOKEN) {
+      this.#stats.tooLong++;
+      this.#pieces = [];
+    } else this.#pieces.push(chunk.slice(start, end));
   }
 }

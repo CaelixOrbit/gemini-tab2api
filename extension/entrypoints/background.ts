@@ -164,45 +164,54 @@ export default defineBackground(() => {
   }
 
   async function preparePage(chat: Chat, tabId: number, url: string): Promise<Selection> {
-    const unavailable: Selection = { access: 'unknown' };
-    const tab = await browser.tabs.get(tabId);
-    if (active !== chat || quota?.reached) return unavailable;
-    const initial = inspectTab(tab);
-    if (initial.access === 'login_required' || initial.access === 'restricted') return initial;
-    const currentUrl = tab.pendingUrl ?? tab.url ?? '';
-    if (!currentUrl.startsWith(GEMINI_PREFIX)) return unavailable;
+    const startedAt = performance.now();
+    let navigate = false;
+    let result: Selection = { access: 'unknown' };
+    try {
+      const tab = await browser.tabs.get(tabId);
+      if (active !== chat || quota?.reached) return result;
+      const initial = inspectTab(tab);
+      if (initial.access === 'login_required' || initial.access === 'restricted') return result = initial;
+      const currentUrl = tab.pendingUrl ?? tab.url ?? '';
+      if (!currentUrl.startsWith(GEMINI_PREFIX)) return result;
 
-    const navigate = currentUrl !== url;
-    const previous = documents.get(tabId)?.documentId;
-    const deadline = performance.now() + NAVIGATION_TIMEOUT;
-    if (navigate) {
-      try {
-        await browser.tabs.update(tabId, { url });
-      } catch {
-        return unavailable;
-      }
-    }
-    while (active === chat && !quota?.reached && performance.now() < deadline) {
-      const page = inspectTab(await browser.tabs.get(tabId));
-      if (active !== chat || quota?.reached) return unavailable;
-      if (page.access === 'login_required' || page.access === 'restricted') return page;
-      const document = page.document;
-      if (page.access === 'ready' && document?.ready && document.ready.url === url && document.ready.resumeConversations === true &&
-          (!navigate || document.documentId !== previous)) {
-        if (navigate || Date.now() - lastCompletionAt < 5_000) {
-          await new Promise<void>((resolve) => setTimeout(resolve, 2_000));
-          if (active !== chat) return unavailable;
-          const observed = await queryQuota(document, chat.requestId);
-          if (observed?.reached) {
-            rememberQuota(document.id, observed);
-            return unavailable;
-          }
+      navigate = currentUrl !== url;
+      const previous = documents.get(tabId)?.documentId;
+      const deadline = performance.now() + NAVIGATION_TIMEOUT;
+      if (navigate) {
+        try {
+          await browser.tabs.update(tabId, { url });
+        } catch {
+          return result;
         }
-        return page;
       }
-      await new Promise<void>((resolve) => setTimeout(resolve, 150));
+      while (active === chat && !quota?.reached && performance.now() < deadline) {
+        const page = inspectTab(await browser.tabs.get(tabId));
+        if (active !== chat || quota?.reached) return result;
+        if (page.access === 'login_required' || page.access === 'restricted') return result = page;
+        const document = page.document;
+        if (page.access === 'ready' && document?.ready && document.ready.url === url && document.ready.resumeConversations === true &&
+            (!navigate || document.documentId !== previous)) {
+          if (navigate || Date.now() - lastCompletionAt < 5_000) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 2_000));
+            if (active !== chat) return result;
+            const observed = await queryQuota(document, chat.requestId);
+            if (observed?.reached) {
+              rememberQuota(document.id, observed);
+              return result;
+            }
+          }
+          return result = page;
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 150));
+      }
+      return result;
+    } finally {
+      console.info('[gt2a:bg] prepare', {
+        requestId: chat.requestId.slice(0, 8), tabId, navigate, isConversation: GEMINI_CONVERSATION.test(url),
+        access: result.access, elapsedMs: Math.round(performance.now() - startedAt),
+      });
     }
-    return unavailable;
   }
 
   async function prepare(current: Connection, request: Extract<GatewayMessage, { type: 'gw:prepare_chat' }>) {
