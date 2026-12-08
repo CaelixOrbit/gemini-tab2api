@@ -3,6 +3,7 @@
 package platform
 
 import (
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -22,6 +23,10 @@ var (
 	procShowWindow               = user32.NewProc("ShowWindow")
 	procSetForegroundWindow      = user32.NewProc("SetForegroundWindow")
 	procGetSystemMetrics         = user32.NewProc("GetSystemMetrics")
+	ole32                        = windows.NewLazySystemDLL("ole32.dll")
+	procCoInitializeEx           = ole32.NewProc("CoInitializeEx")
+	procCoCreateInstance         = ole32.NewProc("CoCreateInstance")
+	procCoUninitialize           = ole32.NewProc("CoUninitialize")
 )
 
 var (
@@ -131,12 +136,81 @@ func processTree(root uint32) map[uint32]bool {
 	return owned
 }
 
+var (
+	clsidTaskbarList = windows.GUID{
+		Data1: 0x56FDF344, Data2: 0xFD6D, Data3: 0x11D0,
+		Data4: [8]byte{0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90},
+	}
+	iidTaskbarList = windows.GUID{
+		Data1: 0x56FDF342, Data2: 0xFD6D, Data3: 0x11D0,
+		Data4: [8]byte{0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90},
+	}
+)
+
+const (
+	coinitApartmentThreaded = 0x2
+	clsctxInprocServer      = 0x1
+	rpcChangedMode          = 0x80010106
+)
+
+type taskbarList struct {
+	ptr         unsafe.Pointer
+	initialized bool
+}
+
+func (t *taskbarList) call(index int, args ...uintptr) uintptr {
+	vtbl := *(*unsafe.Pointer)(t.ptr)
+	fn := *(*uintptr)(unsafe.Add(vtbl, uintptr(index)*unsafe.Sizeof(uintptr(0))))
+	result, _, _ := syscall.SyscallN(fn, append([]uintptr{uintptr(t.ptr)}, args...)...)
+	return result
+}
+
+func newTaskbarList() *taskbarList {
+	hr, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded)
+	initialized := hr == 0
+	if hr != 0 && uint32(hr) != rpcChangedMode {
+		return nil
+	}
+	var ptr unsafe.Pointer
+	hr, _, _ = procCoCreateInstance.Call(
+		uintptr(unsafe.Pointer(&clsidTaskbarList)), 0, clsctxInprocServer,
+		uintptr(unsafe.Pointer(&iidTaskbarList)), uintptr(unsafe.Pointer(&ptr)))
+	if hr != 0 || ptr == nil {
+		if initialized {
+			procCoUninitialize.Call()
+		}
+		return nil
+	}
+	list := &taskbarList{ptr: ptr, initialized: initialized}
+	if list.call(3) != 0 {
+		list.release()
+		return nil
+	}
+	return list
+}
+
+func (t *taskbarList) deleteTab(hwnd windows.HWND) {
+	t.call(5, uintptr(hwnd))
+}
+
+func (t *taskbarList) release() {
+	if t.ptr == nil {
+		return
+	}
+	t.call(2)
+	t.ptr = nil
+	if t.initialized {
+		procCoUninitialize.Call()
+	}
+}
+
 type windowHelper struct {
-	pid  uint32
-	mu   sync.Mutex
-	main map[windows.HWND]bool
-	stop chan struct{}
-	once sync.Once
+	pid        uint32
+	mu         sync.Mutex
+	main       map[windows.HWND]bool
+	mainHidden bool
+	stop       chan struct{}
+	once       sync.Once
 }
 
 func newWindowHelper(pid uint32) *windowHelper {
@@ -153,6 +227,12 @@ func (h *windowHelper) start() {
 }
 
 func (h *windowHelper) loop() {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	taskbar := newTaskbarList()
+	if taskbar != nil {
+		defer taskbar.release()
+	}
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -160,26 +240,33 @@ func (h *windowHelper) loop() {
 		case <-h.stop:
 			return
 		case <-ticker.C:
-			h.sweep()
+			h.sweep(taskbar)
 		}
 	}
 }
 
-func (h *windowHelper) sweep() {
+func (h *windowHelper) sweep(taskbar *taskbarList) {
 	owned := processTree(h.pid)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, hwnd := range topLevelWindows() {
-		if !owned[windowProcess(hwnd)] || h.main[hwnd] || !windowVisible(hwnd) {
+		if !owned[windowProcess(hwnd)] || !windowVisible(hwnd) {
+			continue
+		}
+		if h.main[hwnd] && !h.mainHidden {
 			continue
 		}
 		moveOffscreen(hwnd)
+		if taskbar != nil {
+			taskbar.deleteTab(hwnd)
+		}
 	}
 }
 
 func (h *windowHelper) hideMain() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.mainHidden = true
 	for hwnd := range h.main {
 		if windowVisible(hwnd) {
 			moveOffscreen(hwnd)
@@ -189,8 +276,13 @@ func (h *windowHelper) hideMain() {
 
 func (h *windowHelper) showMain() {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.mainHidden = false
+	main := make([]windows.HWND, 0, len(h.main))
 	for hwnd := range h.main {
+		main = append(main, hwnd)
+	}
+	h.mu.Unlock()
+	for _, hwnd := range main {
 		showMainCenter(hwnd)
 	}
 }
