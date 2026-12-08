@@ -484,7 +484,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if abort {
 			go s.abortAndRelease(ext, run)
 		} else {
-			s.release(ext)
+			s.release(ext, run)
 		}
 	}()
 	diagnostic.phase = "extension_ready"
@@ -521,8 +521,14 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		diagnostic.route = "checkpoint_miss"
 		if geminiConversationURL.MatchString(checkpoint.URL) {
-			targetURL = checkpoint.URL
-			diagnostic.route = "checkpoint_hit"
+			if s.tryClaimURL(checkpoint.URL) {
+				targetURL = checkpoint.URL
+				claimedURL := checkpoint.URL
+				defer s.releaseURL(claimedURL)
+				diagnostic.route = "checkpoint_hit"
+			} else {
+				diagnostic.route = "checkpoint_busy_fork"
+			}
 		} else if checkpoint.URL != "" {
 			diagnostic.route = "checkpoint_url_rejected"
 		}

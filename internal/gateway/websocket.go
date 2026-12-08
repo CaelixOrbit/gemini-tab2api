@@ -35,13 +35,15 @@ type extension struct {
 	cancel              context.CancelFunc
 	ready               chan struct{}
 	resumeConversations bool
+	maxConcurrency      int
+	maxQueued           int
 
 	access       string
 	models       []string
 	pendingNonce uint64
 	lastPong     time.Time
 	queue        []chan struct{}
-	run          *chatRun
+	runs         map[string]*chatRun
 }
 
 type chatRun struct {
@@ -54,14 +56,15 @@ type chatRun struct {
 }
 
 func (e *extension) beginLocked(requestID string) *chatRun {
-	e.run = &chatRun{
-		id: requestID, prepared: make(chan string, 1), deltas: make(chan string, 4), done: make(chan struct{}), discard: make(chan struct{}),
+	run := &chatRun{
+		id: requestID, prepared: make(chan string, 1), deltas: make(chan string, 16), done: make(chan struct{}), discard: make(chan struct{}),
 	}
-	return e.run
+	e.runs[requestID] = run
+	return run
 }
 
 func (e *extension) wakeNextLocked() {
-	if e.run == nil && len(e.queue) != 0 {
+	if len(e.runs) < e.maxConcurrency && len(e.queue) != 0 {
 		select {
 		case e.queue[0] <- struct{}{}:
 		default:
@@ -182,7 +185,8 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 	resumable := slices.Contains(hello.Capabilities, resumeCapability)
 	ext := &extension{
 		id: uuidV4(), conn: conn, ctx: ctx, cancel: stop, ready: make(chan struct{}), resumeConversations: resumable,
-		access: "unknown", lastPong: time.Now(),
+		maxConcurrency: s.opts.MaxConcurrency, maxQueued: s.opts.MaxQueued,
+		access: "unknown", lastPong: time.Now(), runs: make(map[string]*chatRun),
 	}
 	s.mu.Lock()
 	if helloCtx.Err() != nil {
@@ -209,7 +213,7 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 	ack := map[string]any{
 		"type": "gw:hello_ack", "connectionId": ext.id, "capabilities": capabilities,
 		"limits": map[string]any{
-			"maxConcurrency": 1, "maxQueued": maxQueued, "maxWarmTabs": s.opts.MaxWarmTabs,
+			"maxConcurrency": ext.maxConcurrency, "maxQueued": ext.maxQueued, "maxWarmTabs": s.opts.MaxWarmTabs,
 			"maxChatBytes": maxChatBytes, "maxReplyBytes": maxReplyBytes,
 			"queueTimeoutMs": s.opts.QueueTimeout.Milliseconds(), "runTimeoutMs": s.opts.RunTimeout.Milliseconds(),
 		},
@@ -317,8 +321,8 @@ func (s *Server) dispatch(ext *extension, msg extensionMessage) *chatRun {
 			ext.lastPong = time.Now()
 		}
 	case "ext:chat_ready", "ext:stream_delta", "ext:stream_done", "ext:stream_error", "ext:request_cancelled":
-		run := ext.run
-		if run == nil || run.id != msg.RequestID || run.finished() {
+		run := ext.runs[msg.RequestID]
+		if run == nil || run.finished() {
 			return nil
 		}
 		if msg.Type == "ext:chat_ready" {
@@ -435,7 +439,7 @@ func (s *Server) heartbeat(ext *extension) {
 }
 
 func (s *Server) abortAndRelease(ext *extension, run *chatRun) {
-	defer s.release(ext)
+	defer s.release(ext, run)
 	close(run.discard)
 	if run.finished() || ext.ctx.Err() != nil {
 		return

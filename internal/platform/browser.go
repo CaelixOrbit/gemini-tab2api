@@ -91,6 +91,9 @@ func LaunchBrowser(ctx context.Context, browser BrowserExecutable, profileDir, s
 		"--user-data-dir=" + profileDir,
 		"--no-first-run",
 		"--no-default-browser-check",
+		"--disable-backgrounding-occluded-windows",
+		"--disable-renderer-backgrounding",
+		"--disable-background-timer-throttling",
 		startURL,
 	}
 	b := &ManagedBrowser{
@@ -111,6 +114,7 @@ func (b *ManagedBrowser) Done() <-chan struct{} {
 
 func (b *ManagedBrowser) Close() error {
 	b.closeOnce.Do(func() {
+		b.stopOffscreen()
 		b.closeErr = b.stop()
 		if b.closeErr == nil {
 			<-b.done

@@ -39,7 +39,7 @@ func LoadOrCreateConfig(e env.Env) (Config, error) {
 		ListenHost:              "127.0.0.1",
 		Port:                    e.DefaultPort,
 		Browser:                 "auto",
-		BrowserMode:             "visible",
+		BrowserMode:             "hidden",
 		MaxConcurrency:          6,
 		MaxQueued:               6,
 		MaxWarmTabs:             8,

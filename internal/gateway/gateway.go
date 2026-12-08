@@ -35,6 +35,8 @@ type Options struct {
 	DefaultEffort   string
 	QueueTimeout    time.Duration
 	RunTimeout      time.Duration
+	MaxConcurrency  int
+	MaxQueued       int
 	MaxWarmTabs     int
 	Logger          *log.Logger
 }
@@ -46,10 +48,11 @@ type Server struct {
 	stop   context.CancelFunc
 	paired sync.Once
 
-	mu     sync.Mutex
-	addr   net.Addr
-	active *extension
-	quota  *quotaStatus
+	mu           sync.Mutex
+	addr         net.Addr
+	active       *extension
+	quota        *quotaStatus
+	inFlightURLs map[string]bool
 }
 
 func New(opts Options) *Server {
@@ -77,6 +80,12 @@ func New(opts Options) *Server {
 	if opts.RunTimeout <= 0 {
 		opts.RunTimeout = 330 * time.Second
 	}
+	if opts.MaxConcurrency <= 0 {
+		opts.MaxConcurrency = 6
+	}
+	if opts.MaxQueued <= 0 {
+		opts.MaxQueued = maxQueued
+	}
 	if opts.MaxWarmTabs <= 0 {
 		opts.MaxWarmTabs = 8
 	}
@@ -84,7 +93,7 @@ func New(opts Options) *Server {
 		opts.Logger = log.Default()
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	s := &Server{opts: opts, ctx: ctx, stop: stop}
+	s := &Server{opts: opts, ctx: ctx, stop: stop, inFlightURLs: make(map[string]bool)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ws", s.serveWS)
 	mux.HandleFunc("/v1/models", s.authenticate("/v1/models", http.MethodGet, s.models))
@@ -150,6 +159,15 @@ func (s *Server) IsExtensionConnected() bool {
 	return s.active != nil
 }
 
+func (s *Server) CurrentAccess() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.active == nil {
+		return "unknown"
+	}
+	return s.active.access
+}
+
 func (s *Server) detachLocked(ext *extension) {
 	if ext != nil && s.active == ext {
 		s.active = nil
@@ -200,12 +218,12 @@ func (s *Server) acquire(ctx context.Context, requestID string) (*extension, *ch
 		s.mu.Unlock()
 		return nil, nil, fault
 	}
-	if ext.run == nil && len(ext.queue) == 0 {
+	if len(ext.runs) < ext.maxConcurrency && len(ext.queue) == 0 {
 		run := ext.beginLocked(requestID)
 		s.mu.Unlock()
 		return ext, run, nil
 	}
-	if len(ext.queue) == maxQueued {
+	if len(ext.queue) >= ext.maxQueued {
 		s.mu.Unlock()
 		return nil, nil, bridgeBusy.withDiagnostic("queue_full")
 	}
@@ -226,7 +244,9 @@ func (s *Server) acquire(ctx context.Context, requestID string) (*extension, *ch
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	i := slices.Index(ext.queue, ready)
-	ext.queue = slices.Delete(ext.queue, i, i+1)
+	if i >= 0 {
+		ext.queue = slices.Delete(ext.queue, i, i+1)
+	}
 	if s.active != ext {
 		return nil, nil, extensionDisconnected
 	}
@@ -242,12 +262,38 @@ func (s *Server) acquire(ctx context.Context, requestID string) (*extension, *ch
 		ext.wakeNextLocked()
 		return nil, nil, fault
 	}
+	if len(ext.runs) >= ext.maxConcurrency {
+		ext.wakeNextLocked()
+		return nil, nil, bridgeBusy.withDiagnostic("queue_full")
+	}
 	return ext, ext.beginLocked(requestID), nil
 }
 
-func (s *Server) release(ext *extension) {
+func (s *Server) release(ext *extension, run *chatRun) {
 	s.mu.Lock()
-	ext.run = nil
+	delete(ext.runs, run.id)
 	ext.wakeNextLocked()
+	s.mu.Unlock()
+}
+
+func (s *Server) tryClaimURL(url string) bool {
+	if url == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inFlightURLs[url] {
+		return false
+	}
+	s.inFlightURLs[url] = true
+	return true
+}
+
+func (s *Server) releaseURL(url string) {
+	if url == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.inFlightURLs, url)
 	s.mu.Unlock()
 }

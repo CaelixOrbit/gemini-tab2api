@@ -159,7 +159,7 @@ export default defineContentScript({
         send(message);
         lastReport = report;
       }
-      if (port && loggedIn && !quota?.reached && isGeminiApp(url) && document.hasFocus() && !active && !probe && !probed && dom.canProbeModels()) {
+      if (port && loggedIn && !quota?.reached && isGeminiApp(url) && !active && !probe && !probed && dom.canProbeModels()) {
         probed = true;
         const controller = new AbortController();
         const done = dom.availableModels(controller.signal).then((models) => {

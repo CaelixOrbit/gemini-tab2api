@@ -119,6 +119,8 @@ func run(ctx context.Context, dev bool, browserOverride string) error {
 		DefaultEffort:   cfg.DefaultEffort,
 		QueueTimeout:    time.Duration(cfg.QueueTimeoutMs) * time.Millisecond,
 		RunTimeout:      time.Duration(cfg.RunTimeoutMs) * time.Millisecond,
+		MaxConcurrency:  cfg.MaxConcurrency,
+		MaxQueued:       cfg.MaxQueued,
 		MaxWarmTabs:     cfg.MaxWarmTabs,
 	})
 	addr, err := server.Start()
@@ -190,6 +192,28 @@ func run(ctx context.Context, dev bool, browserOverride string) error {
 	deadline.Stop()
 	fmt.Printf("Gateway: http://%s\nConfig: %s\nUnpacked extension: %s\n", addr, e.ConfigPath, e.ExtensionDir)
 	fmt.Println("Sign in on the managed Gemini tab and keep it active.")
+	if cfg.BrowserMode == "hidden" || cfg.BrowserMode == "visible" {
+		hidden := cfg.BrowserMode == "hidden"
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-managed.Done():
+					return
+				case <-time.After(500 * time.Millisecond):
+				}
+				if server.CurrentAccess() != "ready" {
+					continue
+				}
+				managed.StartOffscreen()
+				if hidden {
+					managed.HideMain()
+				}
+				return
+			}
+		}()
+	}
 	select {
 	case <-ctx.Done():
 	case <-managed.Done():
