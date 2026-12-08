@@ -104,19 +104,25 @@ type chatTask struct {
 	ConversationURL string       `json:"conversationUrl"`
 }
 
+type quotaStatus struct {
+	Reached *bool `json:"reached"`
+	ResetAt int64 `json:"resetAt"`
+}
+
 type extensionMessage struct {
-	Type            string   `json:"type"`
-	Nonce           *uint64  `json:"nonce"`
-	Access          string   `json:"access"`
-	AvailableModels []string `json:"availableModels"`
-	RequestID       string   `json:"requestId"`
-	ConversationURL string   `json:"conversationUrl"`
-	Channel         string   `json:"channel"`
-	Delta           string   `json:"delta"`
-	Code            string   `json:"code"`
-	Message         string   `json:"message"`
-	HTTPStatus      int      `json:"httpStatus"`
-	RetryAfterSec   int      `json:"retryAfterSec"`
+	Type            string       `json:"type"`
+	Nonce           *uint64      `json:"nonce"`
+	Access          string       `json:"access"`
+	Quota           *quotaStatus `json:"quota"`
+	AvailableModels []string     `json:"availableModels"`
+	RequestID       string       `json:"requestId"`
+	ConversationURL string       `json:"conversationUrl"`
+	Channel         string       `json:"channel"`
+	Delta           string       `json:"delta"`
+	Code            string       `json:"code"`
+	Message         string       `json:"message"`
+	HTTPStatus      int          `json:"httpStatus"`
+	RetryAfterSec   int          `json:"retryAfterSec"`
 }
 
 func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
@@ -263,6 +269,17 @@ func (e *extension) write(ctx context.Context, msg any) error {
 	return e.conn.Write(ctx, websocket.MessageText, data)
 }
 
+func (s *Server) updateQuotaLocked(quota *quotaStatus, ready bool) {
+	if quota == nil || quota.Reached == nil {
+		return
+	}
+	if *quota.Reached {
+		s.quota = quota
+	} else if ready {
+		s.quota = nil
+	}
+}
+
 func (s *Server) updateExtensionStatus(ext *extension, msg extensionMessage) {
 	switch msg.Access {
 	case "unknown", "ready", "login_required", "restricted":
@@ -276,6 +293,7 @@ func (s *Server) updateExtensionStatus(ext *extension, msg extensionMessage) {
 	}
 	previous := ext.access
 	ext.access, ext.models = msg.Access, msg.AvailableModels
+	s.updateQuotaLocked(msg.Quota, msg.Access == "ready")
 	s.mu.Unlock()
 	if previous != msg.Access {
 		s.opts.Logger.Printf("gateway event=extension_access connection_id=%s from=%s to=%s", ext.id, previous, msg.Access)
@@ -319,6 +337,7 @@ func (s *Server) dispatch(ext *extension, msg extensionMessage) *chatRun {
 			}
 			return nil
 		}
+		s.updateQuotaLocked(msg.Quota, false)
 		run.result = msg
 		close(run.done)
 	default:

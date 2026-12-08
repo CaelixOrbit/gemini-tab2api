@@ -1,4 +1,4 @@
-import type { Attachment } from './protocol';
+import { QUOTA_MESSAGE, type Attachment, type QuotaStatus } from './protocol';
 
 const QUILL = 'rich-textarea .ql-editor[contenteditable="true"]';
 const EDITOR = `${QUILL}, rich-textarea [contenteditable="true"], [contenteditable="true"][role="textbox"], textarea[aria-label]`;
@@ -28,10 +28,13 @@ const EFFORTS = {
 const MODEL_IDS = Object.keys(MODELS) as (keyof typeof MODELS)[];
 const EFFORT_IDS = Object.keys(EFFORTS) as (keyof typeof EFFORTS)[];
 const MENU_TIMEOUT = 5_000;
+const QUOTA_BUTTON = 'button, [role="button"]';
+const QUOTA_ACTION = `${QUOTA_BUTTON}, a[href], [role="link"]`;
+const QUOTA_NOTICE = /^已达到上限\s*[·•]\s*额度将于\s*(.{1,48}?)\s*重置$/u;
 type Model = (typeof MODELS)[keyof typeof MODELS];
 
 export class GeminiError extends Error {
-  constructor(readonly code: string, message: string, readonly httpStatus: number) {
+  constructor(readonly code: string, message: string, readonly httpStatus: number, readonly quota?: QuotaStatus) {
     super(message);
   }
 }
@@ -128,6 +131,71 @@ async function waitFor<T>(read: () => T | undefined | false, timeout: number, si
 }
 
 const normalize = (label: string) => label.normalize('NFKC').replace(/\s+/gu, ' ').trim();
+
+function quotaVisible(element: HTMLElement): boolean {
+  if (!element.isConnected || !element.getClientRects().length || getComputedStyle(element).visibility !== 'visible' ||
+      element.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+  for (let parent: HTMLElement | null = element; parent; parent = parent.parentElement) {
+    if (getComputedStyle(parent).opacity === '0') return false;
+  }
+  return true;
+}
+
+function quotaLabel(row: HTMLElement): string {
+  const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+  const parts: string[] = [];
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const parent = node.parentElement;
+    if (parent && !parent.closest(QUOTA_ACTION) && quotaVisible(parent)) parts.push(node.textContent ?? '');
+  }
+  return normalize(parts.join(' '));
+}
+
+function quotaResetAt(label: string): number | undefined {
+  const match = /^(?:(今天|今日|明天|明日)\s*)?([01]?\d|2[0-3])\s*:\s*([0-5]\d)$/u.exec(label);
+  if (!match) return;
+  const [, day, hours, minutes] = match;
+  const now = new Date();
+  const reset = new Date(now);
+  if (day === '明天' || day === '明日') reset.setDate(reset.getDate() + 1);
+  reset.setHours(Number(hours), Number(minutes), 0, 0);
+  if (reset.getHours() === Number(hours) && reset.getMinutes() === Number(minutes) && reset > now) return reset.getTime();
+}
+
+export function quotaStatus(editor = editorIn()): QuotaStatus | undefined {
+  if (!editor) return;
+  const scope = composer(editor);
+  if (!(scope instanceof HTMLElement)) return;
+  const top = editor.getBoundingClientRect().top;
+  const card = scope.getBoundingClientRect();
+  const above = (element: HTMLElement) => {
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && rect.left >= card.left - 2 && rect.right <= card.right + 2 &&
+      rect.bottom <= top + 4 && top - rect.bottom <= 140 && quotaVisible(element);
+  };
+  const labelIs = (element: HTMLElement, label: string) => normalize(element.innerText ?? '') === label ||
+    normalize(element.getAttribute('aria-label') ?? '') === label;
+  for (const anchor of visible(QUOTA_ACTION, scope)) {
+    if (editor.contains(anchor) || !labelIs(anchor, '查看用量') || !above(anchor)) continue;
+    for (let row = anchor.parentElement; row && row !== scope && !row.contains(editor); row = row.parentElement) {
+      if (!above(row)) continue;
+      if (!anchor.matches(QUOTA_BUTTON) && !visible(QUOTA_BUTTON, row).some((button) => labelIs(button, '升级') && above(button))) continue;
+      const match = QUOTA_NOTICE.exec(quotaLabel(row));
+      if (!match?.[1]) continue;
+      const resetAt = quotaResetAt(match[1]);
+      return resetAt === undefined ? { reached: true } : { reached: true, resetAt };
+    }
+  }
+  if (document.readyState === 'complete' && !hasLoginPrompt() && !isGenerating() && enabled(editor) &&
+      !editor.hasAttribute('readonly') && !editor.closest('[aria-busy="true"]') && visible(UPLOAD, scope).some(enabled)) {
+    return { reached: false };
+  }
+}
+
+export function requireQuotaAvailable(editor = editorIn()): void {
+  const quota = quotaStatus(editor);
+  if (quota?.reached) throw new GeminiError('rate_limit_exceeded', QUOTA_MESSAGE, 429, quota);
+}
 
 function labels(element: HTMLElement): string[] {
   const labelledBy = element.getAttribute('aria-labelledby')?.split(/\s+/u)
@@ -329,6 +397,7 @@ function attachmentInput(editor: HTMLElement, count: number): HTMLInputElement |
 async function uploadViaInput(
   editor: HTMLElement, files: FileList, signal: AbortSignal, responded: () => boolean,
 ): Promise<void> {
+  requireQuotaAvailable(editor);
   const unavailable = new GeminiError('gemini_attachment_ui_unavailable', 'The Gemini file input is unavailable.', 503);
   const findInput = () => attachmentInput(editor, files.length);
   let input: HTMLInputElement | true | undefined = findInput();
@@ -340,6 +409,7 @@ async function uploadViaInput(
   }
   if (input === true || responded()) return;
   signal.throwIfAborted();
+  requireQuotaAvailable(editor);
 
   const failed = new GeminiError('gemini_attachment_input_failed', 'Could not set files on the Gemini file input.', 503);
   try {
@@ -403,21 +473,29 @@ export async function submit(
   attachments: readonly Attachment[] = [],
 ): Promise<void> {
   const editorError = uiError('The Gemini editor is unavailable.');
-  writable(await waitFor(() => editorIn(), 12_000, signal, editorError));
+  const initial = await waitFor(() => editorIn(), 12_000, signal, editorError);
+  requireQuotaAvailable(initial);
+  writable(initial);
   await selectModel(model, effort, signal);
   const editor = await waitFor(() => editorIn(), 12_000, signal, editorError);
+  requireQuotaAvailable(editor);
   writable(editor);
   if (attachments.length) {
     await uploadAttachments(editor, attachments, signal);
     if (editorIn() !== editor || stopButtons().length) throw editorError;
+    requireQuotaAvailable(editor);
   }
   editor.focus();
   if (!attachments.length) writable(editor);
   insertPrompt(editor, prompt);
 
   const sendError = uiError('The Gemini send button is unavailable.');
-  const button = await waitFor(() => sendButton(editor), 8_000, signal, sendError);
+  const button = await waitFor(() => {
+    requireQuotaAvailable(editor);
+    return sendButton(editor);
+  }, 8_000, signal, sendError);
   signal.throwIfAborted();
+  requireQuotaAvailable(editor);
   if (sendButton(editor) !== button) throw sendError;
   beforeClick();
   button.click();

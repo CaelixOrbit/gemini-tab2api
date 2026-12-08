@@ -32,16 +32,30 @@ export type RunChat = {
 };
 export type ToTab = RunChat | { type: 'abort_chat'; requestId: string };
 
+export type QuotaStatus = { reached: boolean; resetAt?: number };
+export const QUOTA_MESSAGE = 'The managed Gemini profile has reached its usage limit.';
+
 export type StreamError = {
   type: 'ext:stream_error';
   requestId: string;
   code: string;
   message: string;
   httpStatus: number;
+  retryAfterSec?: number;
+  quota?: QuotaStatus;
 };
-export type Terminal = StreamError
+export type Terminal = (StreamError
   | { type: 'ext:stream_done'; requestId: string; source: 'network'; conversationUrl?: string }
-  | { type: 'ext:request_cancelled'; requestId: string };
+  | { type: 'ext:request_cancelled'; requestId: string }) & { quota?: QuotaStatus };
+
+export function quotaStreamError(requestId: string, quota: QuotaStatus): StreamError {
+  const remaining = (quota.resetAt ?? 0) - Date.now();
+  return {
+    type: 'ext:stream_error', requestId, code: 'rate_limit_exceeded', message: QUOTA_MESSAGE, httpStatus: 429,
+    retryAfterSec: remaining > 0 && remaining <= 48 * 60 * 60_000 ? Math.ceil(remaining / 1000) : 60,
+    quota,
+  };
+}
 export type TabEvent = Terminal
   | { type: 'ext:stream_delta'; requestId: string; channel: 'text'; delta: string };
 export type TabReady = {
@@ -50,6 +64,7 @@ export type TabReady = {
   resumeConversations: true;
   loggedIn: boolean;
   loginRequired?: boolean;
+  quota?: QuotaStatus;
   availableModels?: string[];
 };
 export type FromTab = TabReady | { type: 'tab:event'; event: TabEvent };

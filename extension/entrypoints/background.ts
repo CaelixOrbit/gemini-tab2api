@@ -1,7 +1,7 @@
 import type { Browser, PublicPath } from 'wxt/browser';
 import {
-  GEMINI_APP, GEMINI_CONVERSATION, GEMINI_PREFIX, isGeminiApp, RESUME_CONVERSATIONS, TAB_PORT,
-  type FromTab, type RunChat, type StreamError, type TabReady, type ToTab,
+  GEMINI_APP, GEMINI_CONVERSATION, GEMINI_PREFIX, isGeminiApp, quotaStreamError, RESUME_CONVERSATIONS, TAB_PORT,
+  type FromTab, type QuotaStatus, type RunChat, type StreamError, type TabReady, type ToTab,
 } from '../lib/protocol';
 
 type Bootstrap = {
@@ -63,6 +63,8 @@ function transmit(connection: Connection, message: object): void {
 export default defineBackground(() => {
   const documents = new Map<number, TabDocument>();
   let active: Chat | undefined;
+  let quota: QuotaStatus | undefined;
+  let quotaTabId: number | undefined;
   let connection: Connection | undefined;
   let connecting = false;
   let retryMs = 1_000;
@@ -95,6 +97,7 @@ export default defineBackground(() => {
     const url = tab?.url ?? document?.ready?.url;
     const status = {
       type: 'ext:status', access, availableModels: document?.ready?.availableModels ?? [],
+      ...(quota ? { quota } : {}),
       tabs: tab ? [{
         id: tab.id, state: document && active?.document === document ? 'leased' : access === 'ready' ? 'idle' : 'opening',
         ...(url && GEMINI_CONVERSATION.test(url) ? { conversationUrl: url } : {}),
@@ -107,6 +110,32 @@ export default defineBackground(() => {
     }
   }
 
+  function rememberQuota(tabId: number, observed?: QuotaStatus) {
+    if (!observed?.reached) return;
+    quota = observed;
+    quotaTabId = tabId;
+  }
+
+  async function updateTabReady(document: TabDocument, ready: TabReady) {
+    document.ready = ready;
+    const observed = ready.quota;
+    if (observed && isGeminiApp(ready.url)) {
+      if (observed.reached) {
+        rememberQuota(document.id, observed);
+      } else if (quotaTabId === undefined || quotaTabId === document.id) {
+        const previous = quota;
+        try {
+          const page = inspectTab(await browser.tabs.get(document.id));
+          if (quota === previous && page.access === 'ready' && page.document === document && document.ready === ready) {
+            quota = observed;
+            quotaTabId = undefined;
+          }
+        } catch {}
+      }
+    }
+    void publishStatus();
+  }
+
   function fail(chat: Chat, error: StreamError) {
     if (active !== chat) return;
     active = undefined;
@@ -117,7 +146,7 @@ export default defineBackground(() => {
   async function preparePage(chat: Chat, tabId: number, url: string, fresh: boolean): Promise<Selection> {
     const unavailable: Selection = { access: 'unknown' };
     const tab = await browser.tabs.get(tabId);
-    if (active !== chat) return unavailable;
+    if (active !== chat || quota?.reached) return unavailable;
     const initial = inspectTab(tab);
     if (initial.access === 'login_required' || initial.access === 'restricted') return initial;
     const currentUrl = tab.pendingUrl ?? tab.url ?? '';
@@ -134,9 +163,9 @@ export default defineBackground(() => {
         return unavailable;
       }
     }
-    while (active === chat && performance.now() < deadline) {
+    while (active === chat && !quota?.reached && performance.now() < deadline) {
       const page = inspectTab(await browser.tabs.get(tabId));
-      if (active !== chat) return unavailable;
+      if (active !== chat || quota?.reached) return unavailable;
       if (page.access === 'login_required' || page.access === 'restricted') return page;
       const document = page.document;
       if (page.access === 'ready' && document?.ready && document.ready.url === url && document.ready.resumeConversations === true &&
@@ -154,6 +183,10 @@ export default defineBackground(() => {
       });
       return;
     }
+    if (quota?.reached) {
+      transmit(current, quotaStreamError(requestId, quota));
+      return;
+    }
     let url = request.conversationUrl ?? GEMINI_APP;
     if (!current.resumeConversations || !isGeminiApp(url)) {
       transmit(current, accessError(requestId, 'unknown'));
@@ -164,16 +197,19 @@ export default defineBackground(() => {
     try {
       const { access, tab } = await selectTab();
       if (active !== chat) return;
+      if (quota?.reached) return fail(chat, quotaStreamError(requestId, quota));
       if (tab?.id === undefined || access === 'login_required' || access === 'restricted') {
         return fail(chat, accessError(requestId, access));
       }
       let page = await preparePage(chat, tab.id, url, url === GEMINI_APP);
       if (active !== chat) return;
+      if (quota?.reached) return fail(chat, quotaStreamError(requestId, quota));
       if (page.access === 'unknown' && url !== GEMINI_APP) {
         url = GEMINI_APP;
         page = await preparePage(chat, tab.id, url, true);
       }
       if (active !== chat) return;
+      if (quota?.reached) return fail(chat, quotaStreamError(requestId, quota));
       if (page.access !== 'ready' || !page.document) return fail(chat, accessError(requestId, page.access));
       chat.document = page.document;
       chat.conversationUrl = url;
@@ -192,11 +228,13 @@ export default defineBackground(() => {
       return;
     }
     if (chat.running) return;
+    if (quota?.reached) return fail(chat, quotaStreamError(requestId, quota));
     const document = chat.document;
     if (!document || conversationUrl !== chat.conversationUrl) return fail(chat, accessError(requestId, 'unknown'));
     try {
       const page = inspectTab(await browser.tabs.get(document.id));
       if (active !== chat || chat.running) return;
+      if (quota?.reached) return fail(chat, quotaStreamError(requestId, quota));
       if (page.access !== 'ready' || page.document !== document || document.ready?.url !== conversationUrl) {
         return fail(chat, accessError(requestId, page.access));
       }
@@ -315,12 +353,14 @@ export default defineBackground(() => {
     port.onMessage.addListener((message: FromTab) => {
       if (documents.get(id) !== document) return;
       if (message.type === 'tab:ready' && message.url.startsWith(GEMINI_PREFIX)) {
-        document.ready = message;
-        void publishStatus();
+        void updateTabReady(document, message);
       } else if (message.type === 'tab:event' && active?.running && active.document === document && active.requestId === message.event.requestId) {
         const { event } = message;
-        transmit(active.connection, event);
-        if (event.type !== 'ext:stream_delta') {
+        if (event.type === 'ext:stream_delta') {
+          transmit(active.connection, event);
+        } else {
+          rememberQuota(id, event.quota);
+          transmit(active.connection, quota?.reached ? { ...event, quota } : event);
           active = undefined;
           void publishStatus();
         }
@@ -331,6 +371,7 @@ export default defineBackground(() => {
     if (change.url || change.status) void publishStatus();
   });
   browser.tabs.onRemoved.addListener((id) => {
+    if (quotaTabId === id) quotaTabId = undefined;
     const document = documents.get(id);
     if (document) removeDocument(document);
     else void publishStatus();

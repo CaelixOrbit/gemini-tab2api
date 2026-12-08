@@ -49,6 +49,7 @@ type Server struct {
 	mu     sync.Mutex
 	addr   net.Addr
 	active *extension
+	quota  *quotaStatus
 }
 
 func New(opts Options) *Server {
@@ -162,8 +163,30 @@ func (s *Server) disconnect(ext *extension) {
 	s.mu.Unlock()
 }
 
+func (s *Server) quotaErrorLocked() *apiError {
+	if s.quota == nil {
+		return nil
+	}
+	fault := newAPIError(http.StatusTooManyRequests, "rate_limit_exceeded", "The managed Gemini profile has reached its usage limit.").withDiagnostic("gemini_quota_reached")
+	fault.retryAfter = 60
+	if remaining := time.Until(time.UnixMilli(s.quota.ResetAt)); remaining > 0 && remaining <= 48*time.Hour {
+		fault.retryAfter = int((remaining + time.Second - 1) / time.Second)
+	}
+	return fault
+}
+
+func (s *Server) quotaError() *apiError {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.quotaErrorLocked()
+}
+
 func (s *Server) acquire(ctx context.Context, requestID string) (*extension, *chatRun, *apiError) {
 	s.mu.Lock()
+	if fault := s.quotaErrorLocked(); fault != nil {
+		s.mu.Unlock()
+		return nil, nil, fault
+	}
 	ext := s.active
 	if ext == nil {
 		s.mu.Unlock()
@@ -206,6 +229,10 @@ func (s *Server) acquire(ctx context.Context, requestID string) (*extension, *ch
 	ext.queue = slices.Delete(ext.queue, i, i+1)
 	if s.active != ext {
 		return nil, nil, extensionDisconnected
+	}
+	if fault := s.quotaErrorLocked(); fault != nil {
+		ext.wakeNextLocked()
+		return nil, nil, fault
 	}
 	if wait.Err() != nil {
 		ext.wakeNextLocked()

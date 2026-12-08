@@ -530,6 +530,11 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if ctx.Err() != nil {
 		return
 	}
+	if fault := s.quotaError(); fault != nil {
+		diagnostic.phase = "quota"
+		diagnostic.reject(w, fault)
+		return
+	}
 	abort = true
 	diagnostic.phase = "prepare"
 	prepareStart := time.Now()
@@ -575,6 +580,11 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		diagnostic.reject(w, run.prepareFailure())
 		return
 	}
+	if fault := s.quotaError(); fault != nil {
+		diagnostic.phase = "quota"
+		diagnostic.reject(w, fault)
+		return
+	}
 	if resume {
 		diagnostic.phase = "checkpoint_invalidate"
 		if err := db.ForgetCheckpoint(ctx, profileID, confirmedURL); err != nil {
@@ -585,6 +595,11 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if ctx.Err() != nil {
+		return
+	}
+	if fault := s.quotaError(); fault != nil {
+		diagnostic.phase = "quota"
+		diagnostic.reject(w, fault)
 		return
 	}
 	diagnostic.phase = "dispatch"

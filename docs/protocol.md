@@ -232,22 +232,23 @@ PRAGMA busy_timeout = 5000;
 - **续聊能力**：`ext:hello` 声明 `resumeConversations`，由 `gw:hello_ack` 确认。未声明能力的旧扩展不会收到准备或聊天任务；聊天请求返回 `503 extension_upgrade_required`，提示重载扩展并刷新受管 Gemini 页。
 - **单标签页准备**：`gw:prepare_chat` 请求已匹配的精确会话 URL，未命中时省略 URL。扩展在同一标签上确认目标文档；找不到目标或短时导航不能确认时，准备空白 `/app` 并以该 URL 回复 `ext:chat_ready`。网关据此选择全量或后缀，并只发一次带同一确认 URL 的 `gw:chat_request`。扩展派发前核对已绑定的标签页和文档，内容脚本在点击前再核对 URL。任务发出后如果确认失效，则终止请求，不换页重发。
 - **终态唯一性**：`ext:chat_ready` 不是终态。准备失败可以直接返回 `ext:stream_error` 或 `ext:request_cancelled`；流式增量最终以 `ext:stream_done`、`ext:stream_error` 或 `ext:request_cancelled` 之一收尾。续聊成功必须报告与准备时相同的精确 URL。
+- **网页额度**：扩展只观察可见的输入卡片额度条，以 `quota: { reached: boolean, resetAt?: number }` 上报，不传页面文案。`resetAt` 是可确认的本地重置时刻（Unix 毫秒）。正常回复仍按原终态成功完成并保存检查点；观察到额满时可在终态同帧携带 `quota`，网关先记录后结束本轮，不取消在途回复。切离页面、普通加载、断连或重置时刻已过均不解封；仅在同一受管 Profile 的可用输入区确认额度条消失并上报 `access: "ready"` 和 `quota.reached: false` 时恢复。
 
 | 方向 / 消息 `type` | 载荷字段定义（`?` 表示可选省略） |
 | :--- | :--- |
 | **E→G `ext:hello`** | `protocol: 1`, `env: "prod" \| "dev"`, `instanceId: string`, `profileId: string`, `pairingKey: string`, `capabilities: string[]`（`singleTabText`, `resumeConversations`） |
 | **G→E `gw:hello_ack`** | `connectionId: string`, `capabilities: string[]`（确认支持的能力）, `limits: { maxConcurrency, maxQueued, maxWarmTabs, maxChatBytes, maxReplyBytes, queueTimeoutMs, runTimeoutMs }` |
 | **G→E `gw:get_status`** | 无额外字段（主动查询当前标签页状态） |
-| **E→G `ext:status`** | `access: "unknown" \| "ready" \| "login_required" \| "restricted"`, `availableModels?: string[]`, `tabs: { id: number, state: "opening" \| "idle" \| "leased", conversationUrl?: string }[]`（当前最多一项） |
+| **E→G `ext:status`** | `access: "unknown" \| "ready" \| "login_required" \| "restricted"`, `quota?: { reached: boolean, resetAt?: number }`, `availableModels?: string[]`, `tabs: { id: number, state: "opening" \| "idle" \| "leased", conversationUrl?: string }[]`（当前最多一项） |
 | **G→E `gw:ping` / E→G `ext:pong`** | `nonce: number` |
 | **G→E `gw:prepare_chat`** | `requestId: string`, `conversationUrl?: string`（可省略或为已匹配的精确会话 URL） |
 | **E→G `ext:chat_ready`** | `requestId: string`, `conversationUrl: string`（确认的精确会话 URL 或 `https://gemini.google.com/app`） |
 | **G→E `gw:chat_request`** | `requestId: string`, `model: string`, `reasoningEffort: string`, `prompt: string`, `attachments?: { filename, mime_type, base64 }[]`, `conversationUrl: string`（同准备确认） |
 | **G→E `gw:abort_request`** | `requestId: string`（取消准备或执行） |
 | **E→G `ext:stream_delta`** | `requestId: string`, `channel: "text"`, `delta: string` |
-| **E→G `ext:stream_done`** | `requestId: string`, `source: "network"`, `conversationUrl?: string`（无有效 URL 的新会话可省略） |
-| **E→G `ext:stream_error`** | `requestId: string`, `code: string`, `message: string`, `httpStatus?: number`, `retryAfterSec?: number` |
-| **E→G `ext:request_cancelled`** | `requestId: string`（响应 `gw:abort_request` 的唯一取消终态） |
+| **E→G `ext:stream_done`** | `requestId: string`, `source: "network"`, `conversationUrl?: string`（无有效 URL 的新会话可省略）, `quota?`（同 `ext:status`，终态仅上报额满） |
+| **E→G `ext:stream_error`** | `requestId: string`, `code: string`, `message: string`, `httpStatus?: number`, `retryAfterSec?: number`, `quota?`（同上） |
+| **E→G `ext:request_cancelled`** | `requestId: string`, `quota?`（同上；此帧仍是 `gw:abort_request` 的唯一取消终态） |
 
 ### 6.2 扩展内部三层通信（SW ↔ Content ↔ MAIN）
 
@@ -257,6 +258,7 @@ PRAGMA busy_timeout = 5000;
 ### 6.3 并发队列、背压与取消收敛
 
 - **单入口背压**：现有 Go 队列一次处理一个请求，最多排队 `6` 个请求；队列满或等待超时返回 `429 bridge_busy`。不为会话续聊额外创建标签页、并发锁或调度池。
+- **额满停发**：网关在入队、唤醒、准备和派发前检查已知额度，额满时返回 `429 rate_limit_exceeded`，不试发请求；扩展在导航、上传和实际点击前也检查。`Retry-After` 优先使用可信未来重置时刻的剩余秒数（向上取整），未知或已过时时用 `60` 秒作为重试提示，不视为恢复。
 - **取消收敛**：扩展每次准备导航最多等待约 `8 s`，网关等待准备确认最多 `20 s`（不含 WS 写入）。取消或准备超时后，网关用同一 `requestId` 发送 `gw:abort_request`。准备中取消会释放待发送任务，已经发给内容脚本的任务沿用 `abort_chat`；等到终态或超过 `5 s` 宽限期后才释放队列槽位，超时则断开该扩展连接。
 - **后续设计**：多标签页并发和全局工作集预算仍保留为后续能力，不由本协议的单标签页流程启用。
 
@@ -299,7 +301,7 @@ stopped ──(启动登录/配置)──► login_visible ──(检测到 acce
 | **403** | `invalid_request_error` | `gemini_account_restricted`（Google 账号受限）、`gemini_access_denied`、`gemini_temporarily_blocked` |
 | **409** | `invalid_request_error` | `gemini_conversation_busy`（显式单会话锁占用中） |
 | **413** | `invalid_request_error` | `request_too_large`、`attachments_too_large` |
-| **429** | `rate_limit_error` | `bridge_busy`（本地并发/队列已满）；`rate_limit_exceeded`（Gemini 上游触发限流，附有效 `Retry-After`） |
+| **429** | `rate_limit_error` | `bridge_busy`（本地并发/队列已满）；`rate_limit_exceeded`（Gemini 上游限流，或检测到网页输入卡片额度已满而未提交，附 `Retry-After`） |
 | **502** | `server_error` | `invalid_tool_call`、`tool_call_required`、`gemini_rpc_error`、`gemini_network_ambiguous` |
 | **503** | `server_error` | `extension_unavailable`、`extension_disconnected`、`gemini_tab_unavailable`、`gemini_ui_unavailable`、`gemini_attachment_upload_failed` |
 | **504** | `server_error` | `bridge_queue_timeout`、`gemini_reply_timeout`、`gemini_reply_unavailable` |

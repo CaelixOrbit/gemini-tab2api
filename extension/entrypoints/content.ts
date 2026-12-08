@@ -3,8 +3,8 @@ import * as dom from '../lib/gemini-dom';
 import { isReplyText } from '../lib/process-session';
 import { ReplyBuffer } from '../lib/reply-buffer';
 import {
-  GEMINI_APP, GEMINI_CONVERSATION, isGeminiApp, isSuccess, NET_SOURCE, TAB_PORT,
-  type FromTab, type NetMessage, type RunChat, type Terminal, type ToTab, type Transport,
+  GEMINI_APP, GEMINI_CONVERSATION, isGeminiApp, isSuccess, NET_SOURCE, quotaStreamError, TAB_PORT,
+  type FromTab, type NetMessage, type QuotaStatus, type RunChat, type Terminal, type ToTab, type Transport,
 } from '../lib/protocol';
 
 type Port = Browser.runtime.Port;
@@ -89,6 +89,7 @@ export default defineContentScript({
     let retryDelay = 250;
     let active: Run | undefined;
     let lastReport = '';
+    let clearQuota: { url: string; confirmed: boolean } | undefined;
     let availableModels: string[] | undefined;
     let probed = false;
     let probe: { controller: AbortController; done: Promise<void> } | undefined;
@@ -102,8 +103,27 @@ export default defineContentScript({
       }
     }
 
+    function quotaForStatus(url: string): QuotaStatus | undefined {
+      const quota = isGeminiApp(url) ? dom.quotaStatus() : undefined;
+      if (quota?.reached !== false) {
+        clearQuota = undefined;
+        return quota;
+      }
+      if (clearQuota?.url !== url) {
+        const candidate = clearQuota = { url, confirmed: false };
+        setTimeout(() => {
+          if (clearQuota !== candidate) return;
+          clearQuota = { url, confirmed: true };
+          reportReady();
+        }, 250);
+      }
+      if (clearQuota.confirmed) return quota;
+    }
+
     function reportReady() {
       if (document.readyState === 'loading') return;
+      const url = location.href;
+      const quota = quotaForStatus(url);
       const loggedIn = dom.isLoggedIn();
       const loginRequired = !loggedIn && dom.hasLoginPrompt();
       if (!loggedIn && (active || probe) && !loginRequired) return;
@@ -113,8 +133,9 @@ export default defineContentScript({
         probe?.controller.abort();
       }
       const message = {
-        type: 'tab:ready', url: location.href, loggedIn, resumeConversations: true,
+        type: 'tab:ready', url, loggedIn, resumeConversations: true,
         ...(loginRequired ? { loginRequired } : {}),
+        ...(quota ? { quota } : {}),
         ...(availableModels !== undefined ? { availableModels } : {}),
       } as const;
       const report = JSON.stringify(message);
@@ -122,7 +143,7 @@ export default defineContentScript({
         send(message);
         lastReport = report;
       }
-      if (port && loggedIn && isGeminiApp(location.href) && document.hasFocus() && !active && !probe && !probed && dom.canProbeModels()) {
+      if (port && loggedIn && !quota?.reached && isGeminiApp(url) && document.hasFocus() && !active && !probe && !probed && dom.canProbeModels()) {
         probed = true;
         const controller = new AbortController();
         const done = dom.availableModels(controller.signal).then((models) => {
@@ -154,6 +175,8 @@ export default defineContentScript({
       const attachments = request.attachments ?? [];
       let terminal: Terminal;
       try {
+        signal.throwIfAborted();
+        dom.requireQuotaAvailable();
         if (probe) {
           probe.controller.abort();
           await probe.done;
@@ -172,16 +195,18 @@ export default defineContentScript({
         if (resumeUrl !== undefined) requireAppPage(resumeUrl);
         delta(run, run.reply.flush());
         const url = location.href;
+        const quota = isGeminiApp(url) ? dom.quotaStatus() : undefined;
         terminal = {
           type: 'ext:stream_done', requestId, source: 'network',
           ...(GEMINI_CONVERSATION.test(url) ? { conversationUrl: url } : {}),
+          ...(quota?.reached ? { quota } : {}),
         };
       } catch (error) {
         if (signal.aborted) terminal = { type: 'ext:request_cancelled', requestId };
         else {
           const failure = error instanceof dom.GeminiError ? error :
             new dom.GeminiError('gemini_ui_unavailable', 'Gemini page interaction failed.', 503);
-          terminal = {
+          terminal = failure.quota?.reached ? quotaStreamError(requestId, failure.quota) : {
             type: 'ext:stream_error', requestId, code: failure.code, message: failure.message, httpStatus: failure.httpStatus,
           };
         }
@@ -283,8 +308,8 @@ export default defineContentScript({
       }, 50);
     });
     observer.observe(document, {
-      childList: true, subtree: true, attributes: true,
-      attributeFilter: ['class', 'style', 'hidden', 'inert', 'aria-hidden', 'aria-expanded', 'aria-label', 'aria-disabled', 'disabled', 'contenteditable', 'role', 'href', 'data-test-id'],
+      childList: true, subtree: true, characterData: true, attributes: true,
+      attributeFilter: ['class', 'style', 'hidden', 'inert', 'aria-hidden', 'aria-expanded', 'aria-label', 'aria-disabled', 'aria-busy', 'disabled', 'readonly', 'contenteditable', 'role', 'href', 'data-test-id'],
     });
     document.addEventListener('DOMContentLoaded', reportReady, { once: true });
     window.addEventListener('popstate', reportReady);
