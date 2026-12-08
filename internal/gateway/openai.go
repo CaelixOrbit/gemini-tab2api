@@ -182,6 +182,7 @@ func decodeChat(w http.ResponseWriter, r *http.Request) (*chatRequest, *apiError
 type preparedPrompt struct {
 	text         string
 	tools        *toolProtocol
+	toolTags     toolBlockTags
 	attachments  []attachment
 	logicalChars int
 }
@@ -287,7 +288,7 @@ func (h chatHistory) replyHash(reply chatOutput) (string, error) {
 	return hex.EncodeToString(h.digest.Sum(nil)), nil
 }
 
-func (h chatHistory) prompt(resume bool) (preparedPrompt, *apiError) {
+func (h chatHistory) prompt(resume bool, requestID string) (preparedPrompt, *apiError) {
 	contextText := h.messagesXML
 	if resume {
 		contextText = "<messages>" + h.messagesXML[h.suffixOffset:]
@@ -297,18 +298,20 @@ func (h chatHistory) prompt(resume bool) (preparedPrompt, *apiError) {
 		}
 	}
 	var functions, rules string
+	var tags toolBlockTags
 	if h.tools != nil {
 		definitions, err := json.Marshal(h.tools.functions)
 		if err != nil {
 			return preparedPrompt{}, invalidTools
 		}
 		functions = "\n\n<functions>" + xmlCdata(string(definitions)) + "</functions>"
-		rules = "\n\n" + h.tools.instructions()
+		tags = turnToolBlockTags(requestID)
+		rules = "\n\n" + h.tools.instructions(tags)
 	}
 	contextText += functions
 	ruleChars := utf8.RuneCountInString(rules)
 	prepared := preparedPrompt{
-		tools: h.tools, attachments: h.attachments,
+		tools: h.tools, toolTags: tags, attachments: h.attachments,
 		logicalChars: utf8.RuneCountInString(contextText) + ruleChars,
 	}
 	if prepared.logicalChars <= maxInlinePromptChars {
@@ -529,7 +532,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		diagnostic.route = "fallback_full"
 	}
 	diagnostic.phase = "pack"
-	prepared, fault := history.prompt(resume)
+	prepared, fault := history.prompt(resume, run.id)
 	if fault != nil {
 		diagnostic.reject(w, fault)
 		return
@@ -598,7 +601,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if prepared.tools != nil {
-		reply.parser = &toolCallParser{protocol: prepared.tools}
+		reply.parser = &toolCallParser{protocol: prepared.tools, tags: prepared.toolTags}
 	}
 	diagnostic.phase, diagnostic.reply = "reply", reply
 	fault, abort = s.relayChat(ctx, ext, run, reply)

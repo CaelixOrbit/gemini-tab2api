@@ -11,13 +11,24 @@ import (
 )
 
 const (
-	toolBlockOpen  = "<gt2a_tool_calls>"
-	toolBlockClose = "</gt2a_tool_calls>"
-	cdataOpen      = "<![CDATA["
-	cdataClose     = "]]>"
-	cdataSplit     = "]]]]><![CDATA[>"
-	toolArgClose   = cdataClose + "</arg>"
+	toolBlockName         = "gt2a_tool_calls"
+	historyToolBlockOpen  = "<" + toolBlockName + ">"
+	historyToolBlockClose = "</" + toolBlockName + ">"
+	cdataOpen             = "<![CDATA["
+	cdataClose            = "]]>"
+	cdataSplit            = "]]]]><![CDATA[>"
+	toolArgClose          = cdataClose + "</arg>"
 )
+
+type toolBlockTags struct {
+	open, close string
+}
+
+func turnToolBlockTags(requestID string) toolBlockTags {
+	shortID, _, _ := strings.Cut(requestID, "-")
+	name := toolBlockName + "_" + shortID
+	return toolBlockTags{open: "<" + name + ">", close: "</" + name + ">"}
+}
 
 var (
 	invalidTools      = newAPIError(http.StatusBadRequest, "invalid_tools", "Provide function tools with valid, unique names and JSON parameters.")
@@ -118,7 +129,7 @@ func (req *chatRequest) toolProtocol() (*toolProtocol, *apiError) {
 	return p, nil
 }
 
-func (p *toolProtocol) instructions() string {
+func (p *toolProtocol) instructions(tags toolBlockTags) string {
 	rules := "Make zero or more function calls in this turn."
 	switch {
 	case p.required && !p.parallel:
@@ -136,17 +147,17 @@ func (p *toolProtocol) instructions() string {
 	}
 	return rules + `
 Emit tool calls only in the visible reply, never in thinking or reasoning content. Use only function and parameter names declared in <functions>. Do not execute the tools or invent results.
-When calling tools, output only a single <gt2a_tool_calls> block with one <call> per invocation. Do not add call IDs or Markdown fences. If no call is needed and calls are optional, reply normally without a block.
+When calling tools, output one block with one <call> per invocation. You may write normal text before the block. Use the exact tags ` + tags.open + ` and ` + tags.close + `, each on its own line starting at the beginning of the line. Do not use the fixed history tags, invent a different tag, or add call IDs or Markdown fences. If no call is needed and calls are optional, reply normally without a block.
 Use one <arg> per argument. Set type to exactly "string" or "json"; no other type values are allowed. For type="string", put the raw string in CDATA: preserve real newlines, quotes and backslashes without JSON escaping. For type="json", put a valid JSON value in CDATA. Replace literal ]]> with ]]]]><![CDATA[> and use XML entities for special characters in parameter names.
 
 Example:
-<gt2a_tool_calls>
+` + tags.open + `
 <call name="FUNCTION_NAME">
 <arg name="STRING_PARAMETER" type="string"><![CDATA[first line
 second line]]></arg>
 <arg name="JSON_PARAMETER" type="json"><![CDATA[{"enabled":true,"items":[1,2]}]]></arg>
 </call>
-</gt2a_tool_calls>`
+` + tags.close
 }
 
 func xmlAttribute(value string) string {
@@ -158,7 +169,7 @@ func xmlCdata(value string) string {
 }
 
 func writeToolHistory(prompt *strings.Builder, calls []toolCall) bool {
-	prompt.WriteString(toolBlockOpen)
+	prompt.WriteString(historyToolBlockOpen)
 	for _, call := range calls {
 		fn := call.Function
 		if call.Type != "function" || fn.Name == "" || fn.Arguments == nil {
@@ -179,7 +190,7 @@ func writeToolHistory(prompt *strings.Builder, calls []toolCall) bool {
 		}
 		prompt.WriteString("</call>")
 	}
-	prompt.WriteString(toolBlockClose)
+	prompt.WriteString(historyToolBlockClose)
 	return true
 }
 
@@ -350,6 +361,7 @@ func parseToolBlock(body string, p *toolProtocol) ([]toolCall, *apiError) {
 
 type toolCallParser struct {
 	protocol *toolProtocol
+	tags     toolBlockTags
 	pending  string
 	midLine  bool
 	calls    []toolCall
@@ -384,7 +396,7 @@ func (p *toolCallParser) push(delta string) (string, *apiError) {
 			}
 		}
 
-		start, end := strings.Index(text, toolBlockOpen), strings.Index(text, toolBlockClose)
+		start, end := p.findTagAtLineStart(text, p.tags.open), p.findTagAtLineStart(text, p.tags.close)
 		if end >= 0 && (start < 0 || end < start) {
 			return plain + text[:end], invalidToolCall("The tool call block has an unexpected closing tag.")
 		}
@@ -404,9 +416,19 @@ func (p *toolCallParser) push(delta string) (string, *apiError) {
 			return plain, invalidToolCall("Only one tool call block is allowed per turn.")
 		}
 		p.block = new(strings.Builder)
-		p.outerFence, p.midLine = fence, true
-		text = text[start+len(toolBlockOpen):]
+		p.outerFence = fence
+		text = text[start+len(p.tags.open):]
 	}
+}
+
+func (p *toolCallParser) findTagAtLineStart(text, tag string) int {
+	if p.lineStart(text, 0) && strings.HasPrefix(text, tag) {
+		return 0
+	}
+	if i := strings.Index(text, "\n"+tag); i >= 0 {
+		return i + 1
+	}
+	return -1
 }
 
 func (p *toolCallParser) lineStart(text string, i int) bool {
@@ -418,8 +440,8 @@ func (p *toolCallParser) lineStart(text string, i int) bool {
 
 func (p *toolCallParser) safeText(text string) string {
 	safe := len(text)
-	if i := strings.LastIndexByte(text, '<'); i >= 0 &&
-		(strings.HasPrefix(toolBlockOpen, text[i:]) || strings.HasPrefix(toolBlockClose, text[i:])) {
+	if i := strings.LastIndexByte(text, '<'); i >= 0 && p.lineStart(text, i) &&
+		(strings.HasPrefix(p.tags.open, text[i:]) || strings.HasPrefix(p.tags.close, text[i:])) {
 		safe = i
 	}
 	lastBreak := strings.LastIndexByte(text, '\n')
@@ -432,7 +454,7 @@ func (p *toolCallParser) safeText(text string) string {
 			continue
 		}
 		for header := range outerFences {
-			if strings.HasPrefix(header+toolBlockOpen, text[i:]) {
+			if strings.HasPrefix(header+p.tags.open, text[i:]) {
 				safe = i
 				break
 			}
@@ -471,13 +493,14 @@ func (p *toolCallParser) readBlock(text string) (string, *apiError) {
 		case strings.HasPrefix(tail, cdataOpen):
 			p.blockOffset += len(cdataOpen)
 			p.inCdata = true
-		case strings.HasPrefix(tail, toolBlockClose):
+		case strings.HasPrefix(tail, p.tags.close):
 			calls, fault := parseToolBlock(body[:p.blockOffset], p.protocol)
 			p.calls, p.block = calls, nil
-			return tail[len(toolBlockClose):], fault
-		case strings.HasPrefix(tail, toolBlockOpen):
+			p.midLine = false
+			return tail[len(p.tags.close):], fault
+		case strings.HasPrefix(tail, p.tags.open):
 			return "", invalidToolCall("Only one tool call block is allowed per turn.")
-		case strings.HasPrefix(cdataOpen, tail), strings.HasPrefix(toolBlockClose, tail), strings.HasPrefix(toolBlockOpen, tail):
+		case strings.HasPrefix(cdataOpen, tail), strings.HasPrefix(p.tags.close, tail), strings.HasPrefix(p.tags.open, tail):
 			return "", nil
 		default:
 			p.blockOffset++
