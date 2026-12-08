@@ -65,6 +65,7 @@ export default defineBackground(() => {
   let active: Chat | undefined;
   let quota: QuotaStatus | undefined;
   let quotaTabId: number | undefined;
+  const quotaRequests = new Map<string, (quota?: QuotaStatus) => void>();
   let connection: Connection | undefined;
   let connecting = false;
   let retryMs = 1_000;
@@ -114,6 +115,24 @@ export default defineBackground(() => {
     if (!observed?.reached) return;
     quota = observed;
     quotaTabId = tabId;
+  }
+
+  function queryQuota(tab: TabDocument, requestId: string): Promise<QuotaStatus | undefined> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        quotaRequests.delete(requestId);
+        resolve(undefined);
+      }, 500);
+      quotaRequests.set(requestId, (observed) => {
+        clearTimeout(timer);
+        resolve(observed);
+      });
+      if (!toTab(tab.port, { type: 'check_quota', requestId })) {
+        clearTimeout(timer);
+        quotaRequests.delete(requestId);
+        resolve(undefined);
+      }
+    });
   }
 
   async function updateTabReady(document: TabDocument, ready: TabReady) {
@@ -195,11 +214,19 @@ export default defineBackground(() => {
     const chat: Chat = { requestId, connection: current };
     active = chat;
     try {
-      const { access, tab } = await selectTab();
+      const { access, tab, document } = await selectTab();
       if (active !== chat) return;
       if (quota?.reached) return fail(chat, quotaStreamError(requestId, quota));
       if (tab?.id === undefined || access === 'login_required' || access === 'restricted') {
         return fail(chat, accessError(requestId, access));
+      }
+      if (document) {
+        const observed = await queryQuota(document, requestId);
+        if (active !== chat) return;
+        if (observed?.reached) {
+          rememberQuota(document.id, observed);
+          return fail(chat, quotaStreamError(requestId, observed));
+        }
       }
       let page = await preparePage(chat, tab.id, url, url === GEMINI_APP);
       if (active !== chat) return;
@@ -354,6 +381,12 @@ export default defineBackground(() => {
       if (documents.get(id) !== document) return;
       if (message.type === 'tab:ready' && message.url.startsWith(GEMINI_PREFIX)) {
         void updateTabReady(document, message);
+      } else if (message.type === 'tab:quota') {
+        const resolve = quotaRequests.get(message.requestId);
+        if (resolve) {
+          quotaRequests.delete(message.requestId);
+          resolve(message.quota);
+        }
       } else if (message.type === 'tab:event' && active?.running && active.document === document && active.requestId === message.event.requestId) {
         const { event } = message;
         if (event.type === 'ext:stream_delta') {

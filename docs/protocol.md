@@ -232,7 +232,7 @@ PRAGMA busy_timeout = 5000;
 - **续聊能力**：`ext:hello` 声明 `resumeConversations`，由 `gw:hello_ack` 确认。未声明能力的旧扩展不会收到准备或聊天任务；聊天请求返回 `503 extension_upgrade_required`，提示重载扩展并刷新受管 Gemini 页。
 - **单标签页准备**：`gw:prepare_chat` 请求已匹配的精确会话 URL，未命中时省略 URL。扩展在同一标签上确认目标文档；找不到目标或短时导航不能确认时，准备空白 `/app` 并以该 URL 回复 `ext:chat_ready`。网关据此选择全量或后缀，并只发一次带同一确认 URL 的 `gw:chat_request`。扩展派发前核对已绑定的标签页和文档，内容脚本在点击前再核对 URL。任务发出后如果确认失效，则终止请求，不换页重发。
 - **终态唯一性**：`ext:chat_ready` 不是终态。准备失败可以直接返回 `ext:stream_error` 或 `ext:request_cancelled`；流式增量最终以 `ext:stream_done`、`ext:stream_error` 或 `ext:request_cancelled` 之一收尾。续聊成功必须报告与准备时相同的精确 URL。
-- **网页额度**：扩展只观察可见的输入卡片额度条，以 `quota: { reached: boolean, resetAt?: number }` 上报，不传页面文案。`resetAt` 是可确认的本地重置时刻（Unix 毫秒）。正常回复仍按原终态成功完成并保存检查点；观察到额满时可在终态同帧携带 `quota`，网关先记录后结束本轮，不取消在途回复。切离页面、普通加载、断连或重置时刻已过均不解封；仅在同一受管 Profile 的可用输入区确认额度条消失并上报 `access: "ready"` 和 `quota.reached: false` 时恢复。
+- **网页额度**：扩展只观察可见的输入卡片额度条，以 `quota: { reached: boolean, resetAt?: number }` 上报，不传页面文案。`resetAt` 是可确认的本地重置时刻（Unix 毫秒）。正常回复仍按原终态成功完成并保存检查点；观察到额满时可在终态同帧携带 `quota`，网关先记录后结束本轮，不取消在途回复。切离页面、普通加载、断连或重置时刻已过均不解封；仅在同一受管 Profile 的可用输入区确认额度条消失并上报 `access: "ready"` 和 `quota.reached: false` 时恢复。`gw:prepare_chat` 到达时，后台在导航或刷新前向当前内容脚本实时查询一次额度；查到额满就直接返回 `429 rate_limit_exceeded`，不进入准备阶段。
 
 | 方向 / 消息 `type` | 载荷字段定义（`?` 表示可选省略） |
 | :--- | :--- |

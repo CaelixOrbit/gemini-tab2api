@@ -83,6 +83,8 @@ func extensionLogReason(code, message string) string {
 		return "network_timeout"
 	case code == "gemini_reply_timeout" && message == "Gemini did not finish the reply in time.":
 		return "reply_wait_timeout"
+	case code == "rate_limit_exceeded" && message == "The managed Gemini profile has reached its usage limit.":
+		return "quota_reached"
 	default:
 		return ""
 	}

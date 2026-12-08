@@ -30,7 +30,7 @@ export type RunChat = {
   attachments?: Attachment[];
   conversationUrl: string;
 };
-export type ToTab = RunChat | { type: 'abort_chat'; requestId: string };
+export type ToTab = RunChat | { type: 'abort_chat'; requestId: string } | { type: 'check_quota'; requestId: string };
 
 export type QuotaStatus = { reached: boolean; resetAt?: number };
 export const QUOTA_MESSAGE = 'The managed Gemini profile has reached its usage limit.';
@@ -67,6 +67,6 @@ export type TabReady = {
   quota?: QuotaStatus;
   availableModels?: string[];
 };
-export type FromTab = TabReady | { type: 'tab:event'; event: TabEvent };
+export type FromTab = TabReady | { type: 'tab:event'; event: TabEvent } | { type: 'tab:quota'; requestId: string; quota?: QuotaStatus };
 
 export const isSuccess = (status: number) => status >= 200 && status < 300;

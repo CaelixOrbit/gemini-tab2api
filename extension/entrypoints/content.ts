@@ -280,7 +280,9 @@ export default defineContentScript({
       });
       connection.onMessage.addListener((message: ToTab) => {
         if (port !== connection) return;
-        if (message.type === 'abort_chat') {
+        if (message.type === 'check_quota') {
+          send({ type: 'tab:quota', requestId: message.requestId, quota: dom.quotaStatus() }, connection);
+        } else if (message.type === 'abort_chat') {
           if (active?.requestId === message.requestId) cancel(active);
         } else if (message.type === 'run_chat') {
           if (active) {
