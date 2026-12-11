@@ -84,9 +84,9 @@ function invoke(method: string, ...args: unknown[]) {
 
 function initialTheme(): Theme {
   try {
-    return localStorage.getItem(themeStorageKey) === "light" ? "light" : "dark";
+    return localStorage.getItem(themeStorageKey) === "dark" ? "dark" : "light";
   } catch {
-    return "dark";
+    return "light";
   }
 }
 

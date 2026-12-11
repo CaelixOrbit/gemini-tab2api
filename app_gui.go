@@ -90,7 +90,7 @@ func runApp(ctx context.Context, dev bool, browserOverride string) error {
 		MinWidth:         680,
 		MinHeight:        460,
 		Frameless:        true,
-		BackgroundColour: application.NewRGB(9, 9, 11),
+		BackgroundColour: application.NewRGB(255, 255, 255),
 	})
 	if closeToTray {
 		window.RegisterHook(events.Common.WindowClosing, func(event *application.WindowEvent) {
