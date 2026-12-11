@@ -28,10 +28,16 @@ const WORKER_HEIGHT = 900;
 export class TabPool {
   private readonly tabs = new Map<number, PoolTab>();
   private readonly navigations = new Map<number, Navigation>();
+  private readonly pendingWindows = new Set<number>();
   private openingWindows = 0;
 
+  constructor() {
+    browser.windows.onRemoved.addListener((windowId) => this.removePendingWindow(windowId));
+  }
+
   get size(): number {
-    return this.tabs.size + this.openingWindows;
+    const otherTabs = this.all.filter((tab) => !this.pendingWindows.has(tab.windowId));
+    return otherTabs.length + this.openingWindows + this.pendingWindows.size;
   }
 
   get all(): PoolTab[] {
@@ -83,7 +89,7 @@ export class TabPool {
   }
 
   reserveIdle(url: string, requestId: string): PoolTab | undefined {
-    const idle = this.all.filter((tab) => !tab.lease && !tab.closing && tab.ready?.loggedIn);
+    const idle = this.all.filter((tab) => this.isIdle(tab) && tab.ready?.loggedIn);
     const tab = idle.find((tab) => tab.url === url) ?? idle[0];
     if (tab) tab.lease = requestId;
     return tab;
@@ -91,27 +97,41 @@ export class TabPool {
 
   async create(url: string, requestId: string, timeout: number): Promise<PoolTab> {
     this.openingWindows++;
-    let tab: PoolTab;
+    let windowId: number;
+    let tabId: number | undefined;
     try {
       // Reserve the tab before Gemini can connect its content script.
       const opened = await browser.windows.create({
         url: 'about:blank', focused: false, width: WORKER_WIDTH, height: WORKER_HEIGHT,
       });
       if (!opened || opened.id === undefined) throw new Error('The managed Gemini window could not be created.');
-      const windowId = opened.id;
-      const tabId = opened.tabs?.[0]?.id ?? (await browser.tabs.query({ windowId }))[0]?.id;
-      if (tabId === undefined) throw new Error('The managed Gemini tab could not be created.');
-      tab = { id: tabId, windowId, url: '', idleSince: Date.now(), lease: requestId };
-      this.tabs.set(tabId, tab);
+      windowId = opened.id;
+      tabId = opened.tabs?.[0]?.id;
+      this.pendingWindows.add(windowId);
     } finally {
       this.openingWindows--;
     }
 
     try {
+      tabId ??= (await browser.tabs.query({ windowId }))[0]?.id;
+      if (tabId === undefined || !this.pendingWindows.has(windowId)) {
+        throw new Error('The managed Gemini tab could not be created.');
+      }
+      const tab: PoolTab = { id: tabId, windowId, url: '', idleSince: Date.now(), lease: requestId };
+      this.tabs.set(tabId, tab);
       await this.navigate(tab, url, timeout);
+      if (!tab.port || !tab.ready) throw new Error('The managed Gemini tab disconnected during initialization.');
+      this.pendingWindows.delete(windowId);
       return tab;
     } catch (error) {
-      this.release(tab, requestId);
+      if (this.pendingWindows.has(windowId)) {
+        try {
+          await browser.windows.remove(windowId);
+          this.removePendingWindow(windowId);
+        } catch {
+          // Keep the window counted until the browser reports that it closed.
+        }
+      }
       throw error;
     }
   }
@@ -132,7 +152,7 @@ export class TabPool {
   }
 
   async evictIdle(): Promise<boolean> {
-    const idle = this.all.filter((tab) => !tab.lease && !tab.closing).sort((a, b) => a.idleSince - b.idleSince);
+    const idle = this.all.filter((tab) => this.isIdle(tab)).sort((a, b) => a.idleSince - b.idleSince);
     const tab = idle[0];
     if (!tab) return false;
     tab.closing = true;
@@ -145,5 +165,16 @@ export class TabPool {
     } finally {
       tab.closing = false;
     }
+  }
+
+  private removePendingWindow(windowId: number): void {
+    if (!this.pendingWindows.delete(windowId)) return;
+    for (const tab of this.tabs.values()) {
+      if (tab.windowId === windowId) this.remove(tab.id);
+    }
+  }
+
+  private isIdle(tab: PoolTab): boolean {
+    return !tab.lease && !tab.closing && !this.pendingWindows.has(tab.windowId);
   }
 }
