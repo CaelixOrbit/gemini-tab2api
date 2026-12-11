@@ -62,7 +62,7 @@ func runApp(ctx context.Context, dev bool, browserOverride string) error {
 		Name:             "main",
 		Title:            "Gemini Tab2API",
 		Width:            640,
-		Height:           500,
+		Height:           540,
 		MinWidth:         420,
 		MinHeight:        380,
 		BackgroundColour: application.NewRGB(242, 246, 251),
