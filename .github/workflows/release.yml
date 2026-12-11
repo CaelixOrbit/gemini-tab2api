@@ -36,12 +36,14 @@ jobs:
             goarch=${target#*/}
             output="dist/gemini-tab2api-$goos-$goarch"
             build_flags=()
+            ldflags="-s -w -X github.com/CaelixOrbit/gemini-tab2api/internal/updater.Version=${version}"
             if [[ $goos == windows ]]; then
               build_flags=(-tags gui)
+              ldflags+=" -H windowsgui"
               output+=.exe
             fi
             CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath "${build_flags[@]}" \
-              -ldflags "-s -w -X github.com/CaelixOrbit/gemini-tab2api/internal/updater.Version=${version}" \
+              -ldflags "$ldflags" \
               -o "$output" .
           done
           (cd dist && sha256sum gemini-tab2api-* > checksums.txt)
