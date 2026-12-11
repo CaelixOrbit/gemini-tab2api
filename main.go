@@ -82,6 +82,7 @@ func run(ctx context.Context, dev bool, browserOverride string, session *desktop
 	if browserOverride != "" {
 		cfg.Browser = browserOverride
 	}
+	session.BrowserConfigured(cfg.Browser)
 	browser, err := platform.DetectBrowser(cfg.Browser, cfg.BrowserPath)
 	if err != nil {
 		return err

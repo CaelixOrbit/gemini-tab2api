@@ -11,6 +11,7 @@ import (
 
 	"github.com/CaelixOrbit/gemini-tab2api/internal/desktop"
 	"github.com/CaelixOrbit/gemini-tab2api/internal/env"
+	"github.com/CaelixOrbit/gemini-tab2api/internal/updater"
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
 )
@@ -35,7 +36,7 @@ func runApp(ctx context.Context, dev bool, browserOverride string) error {
 	if dev {
 		mode = env.ModeDev
 	}
-	session := desktop.NewSession(mode, browserWindowControls, closeToTray)
+	session := desktop.NewSession(mode, updater.CurrentVersion(), browserWindowControls, closeToTray)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -84,11 +85,12 @@ func runApp(ctx context.Context, dev bool, browserOverride string) error {
 	window := app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:             "main",
 		Title:            "Gemini Tab2API",
-		Width:            640,
+		Width:            820,
 		Height:           540,
-		MinWidth:         420,
-		MinHeight:        380,
-		BackgroundColour: application.NewRGB(242, 246, 251),
+		MinWidth:         680,
+		MinHeight:        460,
+		Frameless:        true,
+		BackgroundColour: application.NewRGB(9, 9, 11),
 	})
 	if closeToTray {
 		window.RegisterHook(events.Common.WindowClosing, func(event *application.WindowEvent) {
@@ -116,6 +118,11 @@ func setupTray(app *application.App, window *application.WebviewWindow, service 
 
 	menu := app.Menu.New()
 	menu.Add("打开控制面板").OnClick(func(*application.Context) { showWindow() })
+	menu.Add("复制 API 地址").OnClick(func(*application.Context) {
+		if err := service.CopyAddress(); err != nil {
+			showWindow()
+		}
+	})
 	if browserWindowControls {
 		menu.AddSeparator()
 		menu.Add("显示受管浏览器").OnClick(func(*application.Context) {

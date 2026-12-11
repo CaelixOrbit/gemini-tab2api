@@ -12,8 +12,10 @@ import (
 type Status struct {
 	State                 string `json:"state"`
 	Mode                  string `json:"mode"`
+	Version               string `json:"version"`
 	Address               string `json:"address"`
 	Browser               string `json:"browser"`
+	BrowserPreference     string `json:"browserPreference"`
 	BrowserVisible        bool   `json:"browserVisible"`
 	BrowserAvailable      bool   `json:"browserAvailable"`
 	BrowserWindowControls bool   `json:"browserWindowControls"`
@@ -32,13 +34,24 @@ type Session struct {
 	visibilityChosen bool
 }
 
-func NewSession(mode string, browserWindowControls, closeToTray bool) *Session {
+func NewSession(mode, version string, browserWindowControls, closeToTray bool) *Session {
 	return &Session{status: Status{
 		State:                 "starting",
 		Mode:                  mode,
+		Version:               version,
+		BrowserPreference:     "auto",
 		BrowserWindowControls: browserWindowControls,
 		CloseToTray:           closeToTray,
 	}}
+}
+
+func (s *Session) BrowserConfigured(preference string) {
+	if preference != string(platform.BrowserEdge) && preference != string(platform.BrowserChrome) {
+		preference = "auto"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.status.BrowserPreference = preference
 }
 
 func (s *Session) GatewayStarted(server *gateway.Server, address, apiKey, extensionPath string) {
