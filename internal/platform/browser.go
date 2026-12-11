@@ -75,6 +75,7 @@ type ManagedBrowser struct {
 	stop      func() error
 	closeOnce sync.Once
 	closeErr  error
+	offscreen browserWindows
 }
 
 func LaunchBrowser(ctx context.Context, browser BrowserExecutable, profileDir, startURL string) (*ManagedBrowser, error) {

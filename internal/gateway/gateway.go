@@ -154,18 +154,23 @@ func (s *Server) NotifyBrowserStopped() {
 }
 
 func (s *Server) IsExtensionConnected() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.active != nil
+	connected, _, _ := s.ExtensionStatus()
+	return connected
 }
 
 func (s *Server) CurrentAccess() string {
+	_, _, access := s.ExtensionStatus()
+	return access
+}
+
+// ExtensionStatus reports the handshake and tab state from the same connection.
+func (s *Server) ExtensionStatus() (connected, resumable bool, access string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.active == nil {
-		return "unknown"
+		return false, false, "unknown"
 	}
-	return s.active.access
+	return true, s.active.resumeConversations, s.active.access
 }
 
 func (s *Server) detachLocked(ext *extension) {

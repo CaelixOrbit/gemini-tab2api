@@ -17,6 +17,7 @@ var (
 	procEnumWindows              = user32.NewProc("EnumWindows")
 	procGetWindowThreadProcessId = user32.NewProc("GetWindowThreadProcessId")
 	procIsWindowVisible          = user32.NewProc("IsWindowVisible")
+	procIsIconic                 = user32.NewProc("IsIconic")
 	procGetWindowLongPtrW        = user32.NewProc("GetWindowLongPtrW")
 	procSetWindowLongPtrW        = user32.NewProc("SetWindowLongPtrW")
 	procSetWindowPos             = user32.NewProc("SetWindowPos")
@@ -42,7 +43,9 @@ const (
 	swpNoActivate   = 0x0010
 	swpNoOwnerZ     = 0x0200
 	swpFrameChanged = 0x0020
+	swHide          = 0
 	swShow          = 5
+	swRestore       = 9
 	smCXScreen      = 0
 	smCYScreen      = 1
 	mainWidth       = 1024
@@ -95,6 +98,9 @@ func moveOffscreen(hwnd windows.HWND) {
 }
 
 func showMainCenter(hwnd windows.HWND) {
+	if minimized, _, _ := procIsIconic.Call(uintptr(hwnd)); minimized != 0 {
+		procShowWindow.Call(uintptr(hwnd), swRestore)
+	}
 	screenW, _, _ := procGetSystemMetrics.Call(smCXScreen)
 	screenH, _, _ := procGetSystemMetrics.Call(smCYScreen)
 	x := (int(screenW) - mainWidth) / 2
@@ -103,6 +109,8 @@ func showMainCenter(hwnd windows.HWND) {
 	style, _, _ := procGetWindowLongPtrW.Call(uintptr(hwnd), index)
 	desired := (style &^ wsExToolWindow) | wsExAppWindow
 	if desired != style {
+		// Re-showing the window lets the shell restore its taskbar button.
+		procShowWindow.Call(uintptr(hwnd), swHide)
 		procSetWindowLongPtrW.Call(uintptr(hwnd), index, desired)
 	}
 	procSetWindowPos.Call(uintptr(hwnd), 0, uintptr(x), uintptr(y), mainWidth, mainHeight,
@@ -204,29 +212,43 @@ func (t *taskbarList) release() {
 	}
 }
 
+type browserWindows struct {
+	mu     sync.Mutex
+	helper *windowHelper
+	closed bool
+}
+
 type windowHelper struct {
 	pid        uint32
 	mu         sync.Mutex
 	main       map[windows.HWND]bool
 	mainHidden bool
 	stop       chan struct{}
-	once       sync.Once
+	done       chan struct{}
 }
 
-func newWindowHelper(pid uint32) *windowHelper {
-	return &windowHelper{pid: pid, main: make(map[windows.HWND]bool), stop: make(chan struct{})}
-}
-
-func (h *windowHelper) start() {
-	for _, hwnd := range topLevelWindows() {
-		if windowProcess(hwnd) == h.pid && windowVisible(hwnd) {
-			h.main[hwnd] = true
+func (h *windowHelper) mainWindows() []windows.HWND {
+	var result []windows.HWND
+	for hwnd := range h.main {
+		if windowProcess(hwnd) != h.pid {
+			delete(h.main, hwnd)
+		} else if windowVisible(hwnd) {
+			result = append(result, hwnd)
 		}
 	}
-	go h.loop()
+	if len(result) == 0 {
+		for _, hwnd := range topLevelWindows() {
+			if windowProcess(hwnd) == h.pid && windowVisible(hwnd) {
+				h.main[hwnd] = true
+				result = append(result, hwnd)
+			}
+		}
+	}
+	return result
 }
 
 func (h *windowHelper) loop() {
+	defer close(h.done)
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	taskbar := newTaskbarList()
@@ -263,56 +285,87 @@ func (h *windowHelper) sweep(taskbar *taskbarList) {
 	}
 }
 
-func (h *windowHelper) hideMain() {
+func (h *windowHelper) hideMain() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.mainHidden = true
-	for hwnd := range h.main {
-		if windowVisible(hwnd) {
-			moveOffscreen(hwnd)
-		}
+	windows := h.mainWindows()
+	if len(windows) == 0 {
+		return false
 	}
+	h.mainHidden = true
+	for _, hwnd := range windows {
+		moveOffscreen(hwnd)
+	}
+	return true
 }
 
-func (h *windowHelper) showMain() {
+func (h *windowHelper) showMain() bool {
 	h.mu.Lock()
-	h.mainHidden = false
-	main := make([]windows.HWND, 0, len(h.main))
-	for hwnd := range h.main {
-		main = append(main, hwnd)
+	defer h.mu.Unlock()
+	windows := h.mainWindows()
+	if len(windows) == 0 {
+		return false
 	}
-	h.mu.Unlock()
-	for _, hwnd := range main {
+	h.mainHidden = false
+	for _, hwnd := range windows {
 		showMainCenter(hwnd)
 	}
+	return true
 }
 
-func (h *windowHelper) close() {
-	h.once.Do(func() { close(h.stop) })
-}
+func (b *ManagedBrowser) offscreenHelperLocked() *windowHelper {
+	if b.offscreen.closed {
+		return nil
+	}
+	select {
+	case <-b.done:
+		return nil
+	default:
+	}
 
-var windowHelpers sync.Map
+	if b.offscreen.helper == nil {
+		helper := &windowHelper{
+			pid:  uint32(b.PID),
+			main: make(map[windows.HWND]bool),
+			stop: make(chan struct{}),
+			done: make(chan struct{}),
+		}
+		if len(helper.mainWindows()) == 0 {
+			return nil
+		}
+		b.offscreen.helper = helper
+		go helper.loop()
+	}
+	return b.offscreen.helper
+}
 
 func (b *ManagedBrowser) StartOffscreen() {
-	helper := newWindowHelper(uint32(b.PID))
-	helper.start()
-	windowHelpers.Store(b, helper)
+	b.offscreen.mu.Lock()
+	defer b.offscreen.mu.Unlock()
+	b.offscreenHelperLocked()
 }
 
-func (b *ManagedBrowser) HideMain() {
-	if value, ok := windowHelpers.Load(b); ok {
-		value.(*windowHelper).hideMain()
-	}
+func (b *ManagedBrowser) HideMain() bool {
+	b.offscreen.mu.Lock()
+	defer b.offscreen.mu.Unlock()
+	helper := b.offscreenHelperLocked()
+	return helper != nil && helper.hideMain()
 }
 
-func (b *ManagedBrowser) ShowMain() {
-	if value, ok := windowHelpers.Load(b); ok {
-		value.(*windowHelper).showMain()
-	}
+func (b *ManagedBrowser) ShowMain() bool {
+	b.offscreen.mu.Lock()
+	defer b.offscreen.mu.Unlock()
+	helper := b.offscreenHelperLocked()
+	return helper != nil && helper.showMain()
 }
 
 func (b *ManagedBrowser) stopOffscreen() {
-	if value, ok := windowHelpers.LoadAndDelete(b); ok {
-		value.(*windowHelper).close()
+	b.offscreen.mu.Lock()
+	defer b.offscreen.mu.Unlock()
+	b.offscreen.closed = true
+	if helper := b.offscreen.helper; helper != nil {
+		close(helper.stop)
+		<-helper.done
+		b.offscreen.helper = nil
 	}
 }

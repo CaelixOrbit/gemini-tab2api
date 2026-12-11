@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/CaelixOrbit/gemini-tab2api/internal/desktop"
 	"github.com/CaelixOrbit/gemini-tab2api/internal/env"
 	"github.com/CaelixOrbit/gemini-tab2api/internal/gateway"
 	"github.com/CaelixOrbit/gemini-tab2api/internal/platform"
@@ -44,12 +45,12 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	if err := run(ctx, *dev, *browser); err != nil {
+	if err := runApp(ctx, *dev, *browser); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, dev bool, browserOverride string) error {
+func run(ctx context.Context, dev bool, browserOverride string, session *desktop.Session) error {
 	e, err := env.Resolve(dev)
 	if err != nil {
 		return err
@@ -145,12 +146,18 @@ func run(ctx context.Context, dev bool, browserOverride string) error {
 	if err := storage.SyncExtension(e.ExtensionDir, assets, bootstrap); err != nil {
 		return fmt.Errorf("unpack extension: %w", err)
 	}
+	if session != nil {
+		session.GatewayStarted(server, "http://"+addr.String()+"/v1", cfg.APIKey, e.ExtensionDir)
+	}
 	managed, err := platform.LaunchBrowser(ctx, browser, e.ProfileDir(kind), platform.GeminiAppURL)
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	if session != nil {
+		session.BrowserStarted(managed)
 	}
 	log.Printf("gateway event=managed_browser_started browser=%s", kind)
 	defer func() {
@@ -161,37 +168,39 @@ func run(ctx context.Context, dev bool, browserOverride string) error {
 		log.Printf("gateway event=managed_browser_ended browser=%s reason=%s", kind, reason)
 	}()
 
-	deadline := time.NewTimer(3 * time.Second)
-	defer deadline.Stop()
-	poll := time.NewTicker(100 * time.Millisecond)
-	defer poll.Stop()
-	for !server.IsExtensionConnected() {
-		select {
-		case <-ctx.Done():
-			return managed.Close()
-		case <-managed.Done():
-			return managed.Close()
-		case <-poll.C:
-		case <-deadline.C:
-			if server.IsExtensionConnected() {
-				continue
+	if session == nil {
+		deadline := time.NewTimer(3 * time.Second)
+		defer deadline.Stop()
+		poll := time.NewTicker(100 * time.Millisecond)
+		defer poll.Stop()
+		for !server.IsExtensionConnected() {
+			select {
+			case <-ctx.Done():
+				return managed.Close()
+			case <-managed.Done():
+				return managed.Close()
+			case <-poll.C:
+			case <-deadline.C:
+				if server.IsExtensionConnected() {
+					continue
+				}
+				if err := platform.CopyToClipboard(e.ExtensionDir); err != nil {
+					fmt.Println(e.ExtensionDir)
+				}
+				browserName, extensionsPage := "Chrome", "chrome://extensions"
+				if browser.Kind == platform.BrowserEdge {
+					browserName, extensionsPage = "Edge", "edge://extensions"
+				}
+				fmt.Printf("首次使用 %s 请在浏览器打开 %s，开启右上角【开发者模式】，点击【加载已解压的扩展程序】并粘贴路径（仅首次需要，后续启动将自动加载）\n", browserName, extensionsPage)
+				fmt.Println("加载后请刷新 Gemini 标签页。")
+				poll.Reset(500 * time.Millisecond)
 			}
-			if err := platform.CopyToClipboard(e.ExtensionDir); err != nil {
-				fmt.Println(e.ExtensionDir)
-			}
-			browserName, extensionsPage := "Chrome", "chrome://extensions"
-			if browser.Kind == platform.BrowserEdge {
-				browserName, extensionsPage = "Edge", "edge://extensions"
-			}
-			fmt.Printf("首次使用 %s 请在浏览器打开 %s，开启右上角【开发者模式】，点击【加载已解压的扩展程序】并粘贴路径（仅首次需要，后续启动将自动加载）\n", browserName, extensionsPage)
-			fmt.Println("加载后请刷新 Gemini 标签页。")
-			poll.Reset(500 * time.Millisecond)
 		}
+		poll.Stop()
+		deadline.Stop()
+		fmt.Printf("Gateway: http://%s\nConfig: %s\nUnpacked extension: %s\n", addr, e.ConfigPath, e.ExtensionDir)
+		fmt.Println("Sign in on the managed Gemini tab and keep it active.")
 	}
-	poll.Stop()
-	deadline.Stop()
-	fmt.Printf("Gateway: http://%s\nConfig: %s\nUnpacked extension: %s\n", addr, e.ConfigPath, e.ExtensionDir)
-	fmt.Println("Sign in on the managed Gemini tab and keep it active.")
 	if cfg.BrowserMode == "hidden" || cfg.BrowserMode == "visible" {
 		hidden := cfg.BrowserMode == "hidden"
 		go func() {
@@ -203,12 +212,17 @@ func run(ctx context.Context, dev bool, browserOverride string) error {
 					return
 				case <-time.After(500 * time.Millisecond):
 				}
-				if server.CurrentAccess() != "ready" {
+				_, resumable, access := server.ExtensionStatus()
+				if access != "ready" || (session != nil && !resumable) {
 					continue
 				}
-				managed.StartOffscreen()
-				if hidden {
-					managed.HideMain()
+				if session != nil {
+					session.BrowserReady(hidden)
+				} else {
+					managed.StartOffscreen()
+					if hidden {
+						managed.HideMain()
+					}
 				}
 				return
 			}
