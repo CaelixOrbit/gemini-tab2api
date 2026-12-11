@@ -1,4 +1,4 @@
-//go:build windows && gui
+//go:build (windows || darwin || linux) && !ios && !android
 
 package main
 
@@ -6,11 +6,18 @@ import (
 	"context"
 	"embed"
 	"io/fs"
+	"runtime"
+	"sync"
 
 	"github.com/CaelixOrbit/gemini-tab2api/internal/desktop"
 	"github.com/CaelixOrbit/gemini-tab2api/internal/env"
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
+)
+
+const (
+	browserWindowControls = runtime.GOOS == "windows"
+	closeToTray           = browserWindowControls || runtime.GOOS == "darwin"
 )
 
 //go:embed all:frontend/dist
@@ -28,9 +35,17 @@ func runApp(ctx context.Context, dev bool, browserOverride string) error {
 	if dev {
 		mode = env.ModeDev
 	}
-	session := desktop.NewSession(mode)
+	session := desktop.NewSession(mode, browserWindowControls, closeToTray)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	var startGateway sync.Once
+	gatewayDone := make(chan struct{})
+	shutdown := func() {
+		cancel()
+		startGateway.Do(func() { close(gatewayDone) })
+		<-gatewayDone
+	}
 
 	app := application.New(application.Options{
 		Name: "Gemini Tab2API",
@@ -38,10 +53,18 @@ func runApp(ctx context.Context, dev bool, browserOverride string) error {
 		Assets: application.AssetOptions{
 			Handler: application.BundledAssetFileServer(assets),
 		},
-		Windows: application.WindowsOptions{DisableQuitOnLastWindowClosed: true},
+		Windows:                     application.WindowsOptions{DisableQuitOnLastWindowClosed: closeToTray},
+		DisableDefaultSignalHandler: true,
 	})
-	app.OnShutdown(cancel)
+	// Finish gateway cleanup before native termination, including AppKit's quit path.
+	app.OnShutdown(shutdown)
 	app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
+		startGateway.Do(func() {
+			go func() {
+				defer close(gatewayDone)
+				session.Finish(run(ctx, dev, browserOverride, session))
+			}()
+		})
 		go func() {
 			select {
 			case <-ctx.Done():
@@ -67,13 +90,22 @@ func runApp(ctx context.Context, dev bool, browserOverride string) error {
 		MinHeight:        380,
 		BackgroundColour: application.NewRGB(242, 246, 251),
 	})
-	window.RegisterHook(events.Common.WindowClosing, func(event *application.WindowEvent) {
-		if ctx.Err() == nil {
-			event.Cancel()
-			window.Hide()
-		}
-	})
+	if closeToTray {
+		window.RegisterHook(events.Common.WindowClosing, func(event *application.WindowEvent) {
+			if ctx.Err() == nil {
+				event.Cancel()
+				window.Hide()
+			}
+		})
+		setupTray(app, window, service)
+	}
 
+	err = app.Run()
+	shutdown()
+	return err
+}
+
+func setupTray(app *application.App, window *application.WebviewWindow, service *desktop.Service) {
 	showWindow := func() {
 		window.Show()
 		if window.IsMinimised() {
@@ -84,17 +116,19 @@ func runApp(ctx context.Context, dev bool, browserOverride string) error {
 
 	menu := app.Menu.New()
 	menu.Add("打开控制面板").OnClick(func(*application.Context) { showWindow() })
-	menu.AddSeparator()
-	menu.Add("显示受管浏览器").OnClick(func(*application.Context) {
-		if err := service.SetBrowserVisible(true); err != nil {
-			showWindow()
-		}
-	})
-	menu.Add("收起受管浏览器").OnClick(func(*application.Context) {
-		if err := service.SetBrowserVisible(false); err != nil {
-			showWindow()
-		}
-	})
+	if browserWindowControls {
+		menu.AddSeparator()
+		menu.Add("显示受管浏览器").OnClick(func(*application.Context) {
+			if err := service.SetBrowserVisible(true); err != nil {
+				showWindow()
+			}
+		})
+		menu.Add("收起受管浏览器").OnClick(func(*application.Context) {
+			if err := service.SetBrowserVisible(false); err != nil {
+				showWindow()
+			}
+		})
+	}
 	menu.AddSeparator()
 	menu.Add("退出").OnClick(func(*application.Context) { service.Quit() })
 
@@ -103,15 +137,4 @@ func runApp(ctx context.Context, dev bool, browserOverride string) error {
 	tray.SetMenu(menu)
 	tray.SetTooltip("Gemini Tab2API")
 	tray.OnClick(showWindow)
-
-	gatewayDone := make(chan struct{})
-	go func() {
-		defer close(gatewayDone)
-		session.Finish(run(ctx, dev, browserOverride, session))
-	}()
-
-	err = app.Run()
-	cancel()
-	<-gatewayDone
-	return err
 }

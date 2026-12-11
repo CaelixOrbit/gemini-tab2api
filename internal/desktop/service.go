@@ -10,14 +10,16 @@ import (
 
 // Status is the state the desktop window can display. The API key stays in Go.
 type Status struct {
-	State            string `json:"state"`
-	Mode             string `json:"mode"`
-	Address          string `json:"address"`
-	Browser          string `json:"browser"`
-	BrowserVisible   bool   `json:"browserVisible"`
-	BrowserAvailable bool   `json:"browserAvailable"`
-	ExtensionPath    string `json:"extensionPath"`
-	Error            string `json:"error"`
+	State                 string `json:"state"`
+	Mode                  string `json:"mode"`
+	Address               string `json:"address"`
+	Browser               string `json:"browser"`
+	BrowserVisible        bool   `json:"browserVisible"`
+	BrowserAvailable      bool   `json:"browserAvailable"`
+	BrowserWindowControls bool   `json:"browserWindowControls"`
+	CloseToTray           bool   `json:"closeToTray"`
+	ExtensionPath         string `json:"extensionPath"`
+	Error                 string `json:"error"`
 }
 
 // Session shares the running gateway with the desktop controls.
@@ -30,8 +32,13 @@ type Session struct {
 	visibilityChosen bool
 }
 
-func NewSession(mode string) *Session {
-	return &Session{status: Status{State: "starting", Mode: mode}}
+func NewSession(mode string, browserWindowControls, closeToTray bool) *Session {
+	return &Session{status: Status{
+		State:                 "starting",
+		Mode:                  mode,
+		BrowserWindowControls: browserWindowControls,
+		CloseToTray:           closeToTray,
+	}}
 }
 
 func (s *Session) GatewayStarted(server *gateway.Server, address, apiKey, extensionPath string) {
@@ -48,7 +55,7 @@ func (s *Session) BrowserStarted(browser *platform.ManagedBrowser) {
 	defer s.mu.Unlock()
 	s.browser = browser
 	s.status.Browser = string(browser.Kind)
-	s.status.BrowserVisible = true
+	s.status.BrowserVisible = s.status.BrowserWindowControls
 	s.status.BrowserAvailable = true
 }
 
@@ -128,6 +135,9 @@ func (s *Service) SetBrowserVisible(visible bool) error {
 	session := s.session
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	if !session.status.BrowserWindowControls {
+		return errors.New("请通过系统管理受管浏览器窗口")
+	}
 	if session.browser == nil {
 		return errors.New("受管浏览器尚未启动")
 	}

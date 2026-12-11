@@ -1,3 +1,5 @@
+//go:build (windows || darwin || linux) && !ios && !android
+
 package main
 
 type GreetService struct{}
