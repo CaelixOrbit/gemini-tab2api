@@ -1,25 +1,34 @@
-import { useEffect, useState } from "react";
-import { Call } from "@wailsio/runtime";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Call, Window } from "@wailsio/runtime";
+import { BrandLogo, BrowserLogo, Icon } from "./DesktopIcons";
 
 const desktopService = "github.com/CaelixOrbit/gemini-tab2api/internal/desktop.Service.";
+const themeStorageKey = "tab2api-theme";
+const maskedKey = "••••••••••••";
 
-const connectionStates = {
-  starting: { title: "正在启动", detail: "正在启动网关和受管浏览器。", tone: "pending" },
-  extension_disconnected: { title: "等待扩展连接", detail: "开启开发人员模式，加载已解压的扩展，然后刷新 Gemini。", tone: "pending" },
-  extension_update_required: { title: "扩展需要重新加载", detail: "重新加载 Gemini Tab2API 扩展，然后刷新 Gemini。", tone: "pending" },
-  waiting_for_gemini: { title: "等待 Gemini", detail: "在受管浏览器中打开 Gemini。", tone: "pending" },
-  login_required: { title: "等待登录", detail: "在受管浏览器中登录 Google 账号。", tone: "pending" },
-  restricted: { title: "账号受限", detail: "在受管浏览器中查看 Gemini 的账号提示。", tone: "error" },
-  ready: { title: "网关已就绪", detail: "Gemini 已登录，网关可以接收请求。", tone: "ready" },
-  stopped: { title: "网关已停止", detail: "重新启动程序可恢复连接。", tone: "idle" },
-  error: { title: "网关不可用", detail: "请重新启动程序。", tone: "error" },
+const healthByState = {
+  starting: { text: "正在启动", tone: "loading" },
+  extension_disconnected: { text: "扩展未连接", tone: "warning" },
+  extension_update_required: { text: "扩展需要重载", tone: "warning" },
+  waiting_for_gemini: { text: "正在检测 Gemini", tone: "loading" },
+  login_required: { text: "Gemini 待登录", tone: "warning" },
+  restricted: { text: "Gemini 账号受限", tone: "error" },
+  ready: { text: "服务就绪", tone: "ready" },
+  stopped: { text: "网关已停止", tone: "muted" },
+  error: { text: "网关启动失败", tone: "error" },
 } as const;
 
+type ConnectionState = keyof typeof healthByState;
+type Tone = "ready" | "loading" | "warning" | "error" | "muted";
+type Stage = { text: string; tone: Tone };
+
 interface DesktopStatus {
-  state: keyof typeof connectionStates;
+  state: ConnectionState;
   mode: "" | "prod" | "dev";
+  version: string;
   address: string;
   browser: "" | "edge" | "chrome";
+  browserPreference: "" | "auto" | "edge" | "chrome";
   browserVisible: boolean;
   browserAvailable: boolean;
   browserWindowControls: boolean;
@@ -31,8 +40,10 @@ interface DesktopStatus {
 const initialStatus: DesktopStatus = {
   state: "starting",
   mode: "",
+  version: "",
   address: "",
   browser: "",
+  browserPreference: "",
   browserVisible: false,
   browserAvailable: false,
   browserWindowControls: false,
@@ -41,28 +52,350 @@ const initialStatus: DesktopStatus = {
   error: "",
 };
 
+const routes = {
+  overview: { label: "概览", description: "查看本地网关、浏览器扩展与 Gemini 登录状态", icon: "activity" },
+  browser: { label: "浏览器与扩展", description: "查看受管浏览器、浏览器偏好与扩展目录", icon: "globe" },
+  settings: { label: "接入与设置", description: "复制 API 接入信息，查看窗口后台行为", icon: "settings" },
+} as const;
+
+type Route = keyof typeof routes;
+type Theme = "dark" | "light";
+type CopyTarget = "address" | "key" | "extension";
+
 const browserNames = { edge: "Microsoft Edge", chrome: "Google Chrome" };
+const preferenceNames = { auto: "自动", edge: "Microsoft Edge", chrome: "Google Chrome" };
+const copyTargets = {
+  address: { method: "CopyAddress", label: "API 地址" },
+  key: { method: "CopyAPIKey", label: "API Key" },
+  extension: { method: "CopyExtensionPath", label: "扩展路径" },
+} as const;
+
+interface Actions {
+  busy: boolean;
+  unavailable: boolean;
+  copied: CopyTarget | null;
+  copy: (target: CopyTarget) => void;
+  setBrowserVisible: (visible: boolean) => void;
+}
 
 function invoke(method: string, ...args: unknown[]) {
   return Call.ByName(desktopService + method, ...args);
 }
 
-function connectionDetail(status: DesktopStatus) {
-  const detail = connectionStates[status.state].detail;
+function initialTheme(): Theme {
+  try {
+    return localStorage.getItem(themeStorageKey) === "light" ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
+}
 
-  if (status.state === "extension_disconnected" || status.state === "extension_update_required") {
-    const page = status.browser === "edge" ? "edge://extensions" : "chrome://extensions";
-    return <>在受管浏览器中打开 <code>{page}</code>，{detail}</>;
+function setupPage(browser: DesktopStatus["browser"]) {
+  if (browser === "edge") return <code>edge://extensions</code>;
+  if (browser === "chrome") return <code>chrome://extensions</code>;
+  return <><code>edge://extensions</code> 或 <code>chrome://extensions</code></>;
+}
+
+function linkStages(status: DesktopStatus, unavailable: boolean): Record<"gateway" | "extension" | "gemini", Stage> {
+  const waitingForGateway: Stage = { text: "等待网关", tone: "muted" };
+  const waitingForExtension: Stage = { text: "等待扩展连接", tone: "muted" };
+  let gateway: Stage;
+
+  if (unavailable) {
+    gateway = { text: "状态不可用", tone: "error" };
+  } else if (status.state === "error" || status.state === "stopped") {
+    gateway = healthByState[status.state];
+  } else if (status.address) {
+    gateway = { text: "可用（" + new URL(status.address).host + "）", tone: "ready" };
+  } else {
+    gateway = healthByState.starting;
   }
 
-  return status.error || detail;
+  if (gateway.tone !== "ready") {
+    return { gateway, extension: waitingForGateway, gemini: waitingForGateway };
+  }
+
+  switch (status.state) {
+    case "starting":
+      return { gateway, extension: { text: "等待浏览器启动", tone: "loading" }, gemini: waitingForExtension };
+    case "extension_disconnected":
+      return { gateway, extension: { text: "未连接", tone: "warning" }, gemini: waitingForExtension };
+    case "extension_update_required":
+      return { gateway, extension: { text: "需重新加载", tone: "warning" }, gemini: waitingForExtension };
+  }
+
+  const extension: Stage = { text: "已连接", tone: "ready" };
+  switch (status.state) {
+    case "ready":
+      return { gateway, extension, gemini: { text: "已登录", tone: "ready" } };
+    case "restricted":
+      return { gateway, extension, gemini: { text: "账号受限", tone: "error" } };
+    case "login_required":
+      return { gateway, extension, gemini: { text: "未登录", tone: "warning" } };
+    default:
+      return { gateway, extension, gemini: { text: "检测中", tone: "loading" } };
+  }
+}
+
+function Card({ title, detail, right, children }: { title: string; detail?: string; right?: ReactNode; children: ReactNode }) {
+  return (
+    <section className="card">
+      <header className="card-header">
+        <div>
+          <h2>{title}</h2>
+          {detail && <p>{detail}</p>}
+        </div>
+        {right}
+      </header>
+      <div className="card-body">{children}</div>
+    </section>
+  );
+}
+
+function StatusDot({ tone }: { tone: Tone }) {
+  return <span className="status-dot" data-tone={tone} aria-hidden="true" />;
+}
+
+function CopyButton({ target, enabled, actions, compact = false, label = "复制" }: {
+  target: CopyTarget; enabled: boolean; actions: Actions; compact?: boolean; label?: string;
+}) {
+  const copied = actions.copied === target;
+  const title = "复制 " + copyTargets[target].label;
+  return (
+    <button
+      type="button"
+      className={compact ? "button button-icon" : "button"}
+      data-copied={copied || undefined}
+      disabled={!enabled || actions.busy || actions.unavailable}
+      onClick={() => actions.copy(target)}
+      title={title}
+      aria-label={title}
+    >
+      <Icon name={copied ? "check" : "copy"} size={14} />
+      {!compact && (copied ? "已复制" : label)}
+    </button>
+  );
+}
+
+function BrowserButton({ status, actions, reveal = false }: { status: DesktopStatus; actions: Actions; reveal?: boolean }) {
+  if (!status.browserWindowControls) return null;
+  const visible = reveal || !status.browserVisible;
+  const label = visible ? "显示浏览器" : "收起浏览器";
+  return (
+    <button
+      type="button"
+      className={visible && !reveal ? "button browser-action" : "button button-primary browser-action"}
+      disabled={!status.browserAvailable || actions.busy || actions.unavailable}
+      onClick={() => actions.setBrowserVisible(visible)}
+      title={label}
+      aria-label={label}
+    >
+      <Icon name={visible ? "window" : "hide"} size={14} />
+      <span className="action-label">{label}</span>
+    </button>
+  );
+}
+
+function ChainRow({ label, stage, children }: { label: string; stage: Stage; children?: ReactNode }) {
+  return (
+    <div className="chain-row" data-tone={stage.tone}>
+      <div className="chain-label">
+        <StatusDot tone={stage.tone} />
+        <strong>{label}</strong>
+        <span className="chain-value">{stage.text}</span>
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function OverviewNotice({ status, actions }: { status: DesktopStatus; actions: Actions }) {
+  let title: string;
+  let detail: ReactNode;
+  let tone: "warning" | "error" | "muted";
+  let showBrowser = status.browserAvailable;
+
+  if (actions.unavailable) {
+    title = "无法读取桌面状态";
+    detail = "界面会自动重新连接桌面服务。";
+    tone = "error";
+    showBrowser = false;
+  } else {
+    switch (status.state) {
+      case "extension_disconnected":
+        title = "连接浏览器扩展";
+        detail = <>首次使用时，在受管浏览器打开 {setupPage(status.browser)}，启用开发者模式，加载已解压的扩展，再刷新 Gemini。</>;
+        tone = "warning";
+        break;
+      case "extension_update_required":
+        title = "扩展需要重新加载";
+        detail = <>在受管浏览器打开 {setupPage(status.browser)}，重新加载 Gemini Tab2API 扩展，再刷新 Gemini。</>;
+        tone = "warning";
+        break;
+      case "login_required":
+        title = "登录 Gemini";
+        detail = "在受管浏览器中登录 Google 账号，网关会自动检测登录状态。";
+        tone = "warning";
+        break;
+      case "restricted":
+        title = "Gemini 账号受限";
+        detail = "在受管浏览器中查看并处理 Gemini 的账号提示。";
+        tone = "error";
+        break;
+      case "error":
+        title = "网关启动失败";
+        detail = status.error || "请重新启动程序。";
+        tone = "error";
+        showBrowser = false;
+        break;
+      case "stopped":
+        title = "网关已停止";
+        detail = "重新启动程序可恢复连接。";
+        tone = "muted";
+        showBrowser = false;
+        break;
+      default:
+        return null;
+    }
+  }
+
+  return (
+    <aside className="notice" data-tone={tone}>
+      <Icon name={tone === "muted" ? "info" : "alert"} size={16} />
+      <div>
+        <h2>{title}</h2>
+        <p>{detail}</p>
+        {(status.state === "extension_disconnected" && status.extensionPath && !actions.unavailable
+          || showBrowser && status.browserWindowControls) && (
+          <div className="notice-actions">
+            {status.state === "extension_disconnected" && status.extensionPath && !actions.unavailable
+              && <CopyButton target="extension" enabled actions={actions} label="复制扩展路径" />}
+            {showBrowser && <BrowserButton status={status} actions={actions} reveal />}
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}
+
+function Overview({ status, actions, stages, openSettings }: {
+  status: DesktopStatus; actions: Actions; stages: ReturnType<typeof linkStages>; openSettings: () => void;
+}) {
+  return (
+    <>
+      <Card title="链路状态" right={<span className="chain-summary">本地网关 → 浏览器扩展 → Gemini 网页端</span>}>
+        <ChainRow label="本地网关" stage={stages.gateway} />
+        <ChainRow label="浏览器扩展" stage={stages.extension}>
+          <CopyButton target="extension" enabled={Boolean(status.extensionPath)} actions={actions} label="复制路径" />
+        </ChainRow>
+        <ChainRow label="Gemini 网页端" stage={stages.gemini} />
+      </Card>
+      <OverviewNotice status={status} actions={actions} />
+      <Card title="快速接入" right={<button type="button" className="link-button" onClick={openSettings}>接入与设置 <Icon name="arrow" size={13} /></button>}>
+        <div className="quick-access">
+          <div className="quick-item">
+            <div><span>API 地址</span><code title={status.address || undefined}>{status.address || "等待网关启动"}</code></div>
+            <CopyButton target="address" enabled={Boolean(status.address)} actions={actions} compact />
+          </div>
+          <div className="quick-item">
+            <div><span>API Key</span><code>{status.address ? maskedKey : "等待网关启动"}</code></div>
+            <CopyButton target="key" enabled={Boolean(status.address)} actions={actions} compact />
+          </div>
+        </div>
+      </Card>
+    </>
+  );
+}
+
+function Readout({ id, label, value, placeholder, children, showFolder = false }: {
+  id: string; label: string; value: string; placeholder: string; children: ReactNode; showFolder?: boolean;
+}) {
+  return (
+    <div className="readout">
+      <label htmlFor={id}>{showFolder && <Icon name="folder" size={14} />}{label}</label>
+      <div className="readout-row">
+        <input id={id} value={value} placeholder={placeholder} readOnly spellCheck={false} onFocus={(event) => event.currentTarget.select()} />
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function BrowserPage({ status, actions, extension }: { status: DesktopStatus; actions: Actions; extension: Stage }) {
+  const browser = status.browserAvailable ? status.browser : "";
+  return (
+    <>
+      <Card title="受管浏览器">
+        <div className="browser-instance">
+          <div className="browser-identity">
+            <div className="browser-symbol"><BrowserLogo browser={browser} /></div>
+            <div className="browser-label">
+              <strong>{browser ? browserNames[browser] : "未启动"}</strong>
+              {browser && status.browserWindowControls && (
+                <span className="pill" data-tone={status.browserVisible ? "loading" : "muted"}>
+                  {status.browserVisible ? "窗口已显示" : "后台运行中"}
+                </span>
+              )}
+            </div>
+          </div>
+          <BrowserButton status={status} actions={actions} />
+        </div>
+        <div className="preference-row">
+          <div>
+            <h3>浏览器偏好</h3>
+            {status.browserPreference === "auto" && <p>按系统可用性优先使用 Edge。</p>}
+          </div>
+          <span className="preference-value">{status.browserPreference ? preferenceNames[status.browserPreference] : "待读取"}</span>
+        </div>
+      </Card>
+      <Card title="浏览器扩展" right={<span className="pill" data-tone={extension.tone}><StatusDot tone={extension.tone} />{extension.text}</span>}>
+        <Readout id="extension-path" label="扩展目录路径" value={status.extensionPath} placeholder="等待扩展解包" showFolder>
+          <CopyButton target="extension" enabled={Boolean(status.extensionPath)} actions={actions} label="复制扩展路径" />
+        </Readout>
+        <p className="inline-note">在受管浏览器打开 {setupPage(status.browser)}。首次使用时启用开发者模式并加载已解压的扩展。升级后点击扩展卡片上的重新加载按钮，再刷新 Gemini。</p>
+      </Card>
+    </>
+  );
+}
+
+function SettingsPage({ status, actions }: { status: DesktopStatus; actions: Actions }) {
+  return (
+    <>
+      <Card title="API 配置" detail="将地址与密钥填入支持 OpenAI Chat Completions 的客户端">
+        <div className="settings-fields">
+          <Readout id="api-address" label="API 地址" value={status.address} placeholder="等待网关启动">
+            <CopyButton target="address" enabled={Boolean(status.address)} actions={actions} />
+          </Readout>
+          <Readout id="api-key" label="API Key" value={status.address ? maskedKey : ""} placeholder="等待网关启动">
+            <CopyButton target="key" enabled={Boolean(status.address)} actions={actions} />
+          </Readout>
+        </div>
+      </Card>
+      {status.mode && (
+        <Card title="后台行为">
+          <div className="window-help">
+            <Icon name="info" size={16} />
+            <p>{status.closeToTray
+              ? "关闭面板后网关会继续运行，可通过托盘或菜单栏的应用图标重新打开。点击左下角「退出程序」可停止网关。"
+              : "最小化面板可让网关继续运行。关闭面板或点击「退出程序」会停止网关。"}
+            </p>
+          </div>
+        </Card>
+      )}
+    </>
+  );
 }
 
 function App() {
-  const [status, setStatus] = useState<DesktopStatus>(initialStatus);
+  const [route, setRoute] = useState<Route>("overview");
+  const [theme, setTheme] = useState(initialTheme);
+  const [status, setStatus] = useState(initialStatus);
   const [statusUnavailable, setStatusUnavailable] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState<{ message: string; error?: boolean }>();
+  const [copied, setCopied] = useState<CopyTarget | null>(null);
+  const [failure, setFailure] = useState("");
+  const copyTimer = useRef(0);
+  const statusRevision = useRef(0);
 
   useEffect(() => {
     let mounted = true;
@@ -71,15 +404,15 @@ function App() {
     async function refresh() {
       if (refreshing || document.visibilityState === "hidden") return;
       refreshing = true;
-
+      const revision = statusRevision.current;
       try {
         const nextStatus: DesktopStatus = await invoke("Status");
-        if (mounted) {
+        if (mounted && revision === statusRevision.current) {
           setStatus(nextStatus);
           setStatusUnavailable(false);
         }
       } catch {
-        if (mounted) setStatusUnavailable(true);
+        if (mounted && revision === statusRevision.current) setStatusUnavailable(true);
       } finally {
         refreshing = false;
       }
@@ -91,143 +424,123 @@ function App() {
     return () => {
       mounted = false;
       window.clearInterval(timer);
+      window.clearTimeout(copyTimer.current);
       document.removeEventListener("visibilitychange", refresh);
     };
   }, []);
 
-  async function perform(method: string, success: string, failure: string, ...args: unknown[]) {
-    setBusy(true);
-
+  function toggleTheme() {
+    const next = theme === "dark" ? "light" : "dark";
+    setTheme(next);
     try {
-      await invoke(method, ...args);
-      setFeedback({ message: success });
+      localStorage.setItem(themeStorageKey, next);
     } catch {
-      setFeedback({ message: failure, error: true });
+      // The current window still uses the selected theme when storage is unavailable.
+    }
+  }
+
+  async function perform(action: () => Promise<unknown>, message: string) {
+    setBusy(true);
+    setFailure("");
+    try {
+      await action();
+      return true;
+    } catch {
+      setFailure(message);
+      return false;
     } finally {
       setBusy(false);
     }
   }
 
-  const state = statusUnavailable ? connectionStates.error : connectionStates[status.state];
-  const browserName = status.browser ? browserNames[status.browser] : "";
-  const canControlBrowser = status.browserAvailable && !statusUnavailable && !busy;
-  const windowHint = status.closeToTray
-    ? "关闭窗口后，可通过托盘或菜单栏的应用图标重新打开。"
-    : "最小化窗口后网关会继续运行，关闭窗口会退出程序。";
-  const quitFailure = status.closeToTray ? "无法退出，请通过托盘或菜单栏退出。" : "无法退出，请关闭窗口。";
-  const canCopyCredentials = Boolean(status.address) && !statusUnavailable && !busy;
-  const showExtensionCopy = status.state === "extension_disconnected" && Boolean(status.extensionPath) && !statusUnavailable;
+  async function copy(target: CopyTarget) {
+    const { method, label } = copyTargets[target];
+    window.clearTimeout(copyTimer.current);
+    setCopied(null);
+    if (await perform(() => invoke(method), "无法复制 " + label + "。")) {
+      setCopied(target);
+      copyTimer.current = window.setTimeout(() => setCopied(null), 1600);
+    }
+  }
+
+  async function setBrowserVisible(visible: boolean) {
+    const changed = await perform(() => invoke("SetBrowserVisible", visible), visible ? "无法显示受管浏览器。" : "无法收起受管浏览器。");
+    if (changed) {
+      statusRevision.current += 1;
+      setStatus((current) => ({ ...current, browserVisible: visible }));
+    }
+  }
+
+  const actions = { busy, unavailable: statusUnavailable, copied, copy, setBrowserVisible };
+  const stages = linkStages(status, statusUnavailable);
+  const health: Stage = statusUnavailable ? { text: "状态不可用", tone: "error" } : healthByState[status.state];
+  const activeRoute = routes[route];
+  const version = status.version && status.version !== "dev"
+    ? (status.version.startsWith("v") ? status.version : "v" + status.version)
+    : "";
+  const themeLabel = theme === "dark" ? "切换到浅色" : "切换到深色";
+  const closeLabel = status.closeToTray ? "收起到托盘" : "关闭窗口";
 
   return (
-    <main className="desktop-shell">
-      <header className="page-header">
-        <div>
-          <h1>Gemini Tab2API</h1>
-          <p>本地 OpenAI 兼容网关</p>
+    <div className="app-shell" data-theme={theme}>
+      <aside className="sidebar">
+        <div className="brandbar">
+          <BrandLogo />
+          <span className="brand-name">tab2api</span>
+          {(version || status.mode === "dev") && <span className="version" title={version || "开发环境"}>{version || "开发"}</span>}
         </div>
-        {status.mode && (
-          <span className="environment" data-mode={status.mode}>
-            {status.mode === "dev" ? "开发环境" : "正式环境"}
-          </span>
-        )}
-      </header>
-
-      <section className="connection-panel" aria-labelledby="connection-title" data-tone={state.tone}>
-        <div className="connection-content">
-          <div role="status">
-            <div className="connection-label">
-              <span className="status-lamp" aria-hidden="true" />
-              <span>连接状态</span>
-            </div>
-            <h2 id="connection-title">{state.title}</h2>
-            <p>{statusUnavailable ? "无法读取桌面状态，正在尝试重新连接。" : connectionDetail(status)}</p>
+        <nav className="sidebar-nav" aria-label="主导航">
+          {(Object.keys(routes) as Route[]).map((id) => {
+            const item = routes[id];
+            return (
+              <button type="button" key={id} title={item.label} aria-label={item.label} aria-current={id === route ? "page" : undefined} onClick={() => setRoute(id)}>
+                <Icon name={item.icon} />
+                <span>{item.label}</span>
+                {id === "overview" && (health.tone === "warning" || health.tone === "error") && <StatusDot tone={health.tone} />}
+              </button>
+            );
+          })}
+        </nav>
+        <footer className="sidebar-footer">
+          <button type="button" className="health-pill" data-tone={health.tone} title={health.text + "，查看概览"} aria-label={health.text + "，查看概览"} onClick={() => setRoute("overview")}>
+            <StatusDot tone={health.tone} />
+            <span>{health.text}</span>
+          </button>
+          <button type="button" className="quit-button" disabled={busy} title="退出程序" aria-label="退出程序" onClick={() => void perform(() => invoke("Quit"), "无法退出程序。")}>
+            <Icon name="power" size={14} />
+            <span>退出程序</span>
+          </button>
+        </footer>
+      </aside>
+      <div className="main-panel">
+        <header className="titlebar">
+          <div className="title-text">
+            <h1>{activeRoute.label}</h1>
+            <p>{activeRoute.description}</p>
           </div>
-          {showExtensionCopy && (
-            <button
-              className="button button-extension"
-              type="button"
-              disabled={busy}
-              onClick={() => void perform("CopyExtensionPath", "已复制扩展路径。", "无法复制扩展路径。")}
-            >
-              复制扩展路径
+          <div className="title-actions">
+            <BrowserButton status={status} actions={actions} />
+            <button type="button" className="window-button theme-button" title={themeLabel} aria-label={themeLabel} onClick={toggleTheme}>
+              <Icon name={theme === "dark" ? "sun" : "moon"} />
             </button>
-          )}
-        </div>
-        {(browserName || status.browserWindowControls) && (
-          <div className="browser-controls">
-            {browserName && <span className="browser-name">{browserName}</span>}
-            {status.browserWindowControls && (
-              <>
-                <button
-                  className="button button-show"
-                  type="button"
-                  disabled={!canControlBrowser}
-                  onClick={() => void perform("SetBrowserVisible", "已显示浏览器。", "无法显示浏览器。", true)}
-                >
-                  显示浏览器
-                </button>
-                <button
-                  className="button button-hide"
-                  type="button"
-                  disabled={!canControlBrowser || !status.browserVisible}
-                  onClick={() => void perform("SetBrowserVisible", "已收起浏览器。", "无法收起浏览器。", false)}
-                >
-                  收起浏览器
-                </button>
-              </>
-            )}
+            <span className="title-separator" aria-hidden="true" />
+            <button type="button" className="window-button" disabled={busy} title="最小化" aria-label="最小化" onClick={() => void perform(() => Window.Minimise(), "无法最小化窗口。")}>
+              <Icon name="minus" />
+            </button>
+            <button type="button" className="window-button close-button" disabled={busy} title={closeLabel} aria-label={closeLabel} onClick={() => void perform(() => status.closeToTray ? Window.Hide() : Window.Close(), "无法关闭窗口。")}>
+              <Icon name="close" />
+            </button>
           </div>
-        )}
-      </section>
-
-      <section className="credentials-section" aria-labelledby="credentials-title">
-        <h2 id="credentials-title">客户端接入</h2>
-        <dl className="credentials">
-          <div className="credential">
-            <dt>API 地址</dt>
-            <dd>
-              <span className="credential-value">{status.address ? <code>{status.address}</code> : "等待网关启动"}</span>
-              <button
-                className="button button-copy"
-                type="button"
-                disabled={!canCopyCredentials}
-                onClick={() => void perform("CopyAddress", "已复制 API 地址。", "无法复制 API 地址。")}
-              >
-                复制地址
-              </button>
-            </dd>
-          </div>
-          <div className="credential">
-            <dt>API 密钥</dt>
-            <dd>
-              <span className="credential-value">{status.address ? "已配置" : "等待网关启动"}</span>
-              <button
-                className="button button-copy"
-                type="button"
-                disabled={!canCopyCredentials}
-                onClick={() => void perform("CopyAPIKey", "已复制 API 密钥。", "无法复制 API 密钥。")}
-              >
-                复制密钥
-              </button>
-            </dd>
-          </div>
-        </dl>
-      </section>
-
-      <footer className="page-footer">
-        <p className="feedback" data-error={feedback?.error || undefined} role="status">
-          {feedback?.message || (status.mode && windowHint)}
-        </p>
-        <button
-          className="button button-quit"
-          type="button"
-          disabled={busy}
-          onClick={() => void perform("Quit", "正在退出。", quitFailure)}
-        >
-          退出程序
-        </button>
-      </footer>
-    </main>
+        </header>
+        {failure && <p className="action-failure" role="alert">{failure}</p>}
+        <p className="sr-only" role="status">{copied && "已复制 " + copyTargets[copied].label}</p>
+        <main className="content" key={route}>
+          {route === "overview" && <Overview status={status} actions={actions} stages={stages} openSettings={() => setRoute("settings")} />}
+          {route === "browser" && <BrowserPage status={status} actions={actions} extension={stages.extension} />}
+          {route === "settings" && <SettingsPage status={status} actions={actions} />}
+        </main>
+      </div>
+    </div>
   );
 }
 
