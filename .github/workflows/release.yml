@@ -16,12 +16,16 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: extension/package-lock.json
+          cache-dependency-path: |
+            extension/package-lock.json
+            frontend/package-lock.json
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
       - run: npm ci --prefix extension
       - run: npm run build --prefix extension
+      - run: npm ci --prefix frontend
+      - run: npm run build --prefix frontend
       - name: Build binaries and checksums
         shell: bash
         run: |
@@ -31,10 +35,12 @@ jobs:
             goos=${target%/*}
             goarch=${target#*/}
             output="dist/gemini-tab2api-$goos-$goarch"
+            build_flags=()
             if [[ $goos == windows ]]; then
+              build_flags=(-tags gui)
               output+=.exe
             fi
-            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath \
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath "${build_flags[@]}" \
               -ldflags "-s -w -X github.com/CaelixOrbit/gemini-tab2api/internal/updater.Version=${version}" \
               -o "$output" .
           done
