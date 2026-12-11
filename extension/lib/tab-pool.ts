@@ -6,21 +6,18 @@ type Port = Browser.runtime.Port;
 export type PoolTab = {
   id: number;
   windowId: number;
-  port: Port;
+  port?: Port;
   ready?: TabReady;
   url: string;
   idleSince: number;
   lease?: string;
+  closing?: boolean;
 };
 
-type ReadyWaiter = {
-  resolve: (tab: PoolTab) => void;
-  reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
-};
-
-type AttachWaiter = {
-  resolve: (tabId: number) => void;
+type Navigation = {
+  previousPort?: Port;
+  url: string;
+  resolve: () => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 };
@@ -28,17 +25,13 @@ type AttachWaiter = {
 const WORKER_WIDTH = 1280;
 const WORKER_HEIGHT = 900;
 
-function tabClosed(): Error {
-  return new Error('The Gemini tab closed before it became ready.');
-}
-
 export class TabPool {
   private readonly tabs = new Map<number, PoolTab>();
-  private readonly readyWaiters = new Map<number, ReadyWaiter[]>();
-  private readonly attachWaiters = new Map<number, AttachWaiter>();
+  private readonly navigations = new Map<number, Navigation>();
+  private openingWindows = 0;
 
   get size(): number {
-    return this.tabs.size;
+    return this.tabs.size + this.openingWindows;
   }
 
   get all(): PoolTab[] {
@@ -46,113 +39,111 @@ export class TabPool {
   }
 
   attach(port: Port, tabId: number, windowId: number): PoolTab {
-    const tab: PoolTab = { id: tabId, windowId, port, url: '', idleSince: Date.now() };
-    this.tabs.set(tabId, tab);
-    const waiter = this.attachWaiters.get(windowId);
-    if (waiter) {
-      this.attachWaiters.delete(windowId);
-      clearTimeout(waiter.timer);
-      waiter.resolve(tabId);
+    let tab = this.tabs.get(tabId);
+    if (!tab) {
+      tab = { id: tabId, windowId, url: '', idleSince: Date.now() };
+      this.tabs.set(tabId, tab);
     }
+    tab.windowId = windowId;
+    tab.port = port;
+    tab.ready = undefined;
+    tab.url = '';
     return tab;
   }
 
-  detach(tabId: number): void {
+  disconnect(tab: PoolTab, port: Port): void {
+    if (tab.port !== port) return;
+    tab.port = undefined;
+    tab.ready = undefined;
+    if (!this.navigations.has(tab.id)) this.remove(tab.id);
+  }
+
+  remove(tabId: number): PoolTab | undefined {
+    const tab = this.tabs.get(tabId);
+    if (!tab) return;
     this.tabs.delete(tabId);
-    const waiters = this.readyWaiters.get(tabId);
-    this.readyWaiters.delete(tabId);
-    for (const waiter of waiters ?? []) {
-      clearTimeout(waiter.timer);
-      waiter.reject(tabClosed());
-    }
+    tab.port = undefined;
+    tab.ready = undefined;
+    this.navigations.get(tabId)?.reject(new Error('The Gemini tab closed before it became ready.'));
+    return tab;
   }
 
   update(tab: PoolTab, ready: TabReady): void {
     tab.ready = ready;
     tab.url = ready.url;
-    const waiters = this.readyWaiters.get(tab.id);
-    if (!waiters) return;
-    this.readyWaiters.delete(tab.id);
-    for (const waiter of waiters) {
-      clearTimeout(waiter.timer);
-      waiter.resolve(tab);
-    }
+    const navigation = this.navigations.get(tab.id);
+    if (!navigation || (tab.port === navigation.previousPort && ready.url !== navigation.url)) return;
+    if (ready.loggedIn || ready.loginRequired || ready.quota?.reached) navigation.resolve();
   }
 
-  release(tab: PoolTab): void {
+  release(tab: PoolTab, requestId: string): void {
+    if (tab.lease !== requestId) return;
     tab.lease = undefined;
     tab.idleSince = Date.now();
   }
 
-  findIdle(url: string): PoolTab | undefined {
-    const idle = this.all.filter((tab) => !tab.lease && tab.ready?.loggedIn);
-    return idle.find((tab) => tab.url === url) ?? idle[0];
+  reserveIdle(url: string, requestId: string): PoolTab | undefined {
+    const idle = this.all.filter((tab) => !tab.lease && !tab.closing && tab.ready?.loggedIn);
+    const tab = idle.find((tab) => tab.url === url) ?? idle[0];
+    if (tab) tab.lease = requestId;
+    return tab;
   }
 
-  async create(url: string, timeout: number): Promise<PoolTab> {
-    const opened = await browser.windows.create({
-      url, focused: false, width: WORKER_WIDTH, height: WORKER_HEIGHT,
+  async create(url: string, requestId: string, timeout: number): Promise<PoolTab> {
+    this.openingWindows++;
+    let tab: PoolTab;
+    try {
+      // Reserve the tab before Gemini can connect its content script.
+      const opened = await browser.windows.create({
+        url: 'about:blank', focused: false, width: WORKER_WIDTH, height: WORKER_HEIGHT,
+      });
+      if (!opened || opened.id === undefined) throw new Error('The managed Gemini window could not be created.');
+      const windowId = opened.id;
+      const tabId = opened.tabs?.[0]?.id ?? (await browser.tabs.query({ windowId }))[0]?.id;
+      if (tabId === undefined) throw new Error('The managed Gemini tab could not be created.');
+      tab = { id: tabId, windowId, url: '', idleSince: Date.now(), lease: requestId };
+      this.tabs.set(tabId, tab);
+    } finally {
+      this.openingWindows--;
+    }
+
+    try {
+      await this.navigate(tab, url, timeout);
+      return tab;
+    } catch (error) {
+      this.release(tab, requestId);
+      throw error;
+    }
+  }
+
+  async navigate(tab: PoolTab, url: string, timeout: number): Promise<void> {
+    const ready = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('The Gemini page did not become ready in time.')), timeout);
+      this.navigations.set(tab.id, { previousPort: tab.port, url, resolve, reject, timer });
     });
-    if (!opened) throw new Error('The managed Gemini window could not be created.');
-    const windowId = opened.id;
-    if (windowId === undefined) throw new Error('The managed Gemini window could not be created.');
-    const tabId = opened.tabs?.[0]?.id ?? await this.waitAttach(windowId, timeout);
-    const tab = this.tabs.get(tabId);
-    if (!tab) throw new Error('The managed Gemini tab could not be attached.');
-    if (tab.ready) return tab;
-    return this.waitNext(tab, timeout);
-  }
-
-  async navigate(tab: PoolTab, url: string, timeout: number): Promise<PoolTab> {
-    const next = this.waitNext(tab, timeout);
-    await browser.tabs.update(tab.id, { url });
-    return next;
+    try {
+      await Promise.all([ready, browser.tabs.update(tab.id, { url })]);
+    } finally {
+      const navigation = this.navigations.get(tab.id);
+      if (navigation) clearTimeout(navigation.timer);
+      this.navigations.delete(tab.id);
+      if (!tab.port) this.remove(tab.id);
+    }
   }
 
   async evictIdle(): Promise<boolean> {
-    const idle = this.all.filter((tab) => !tab.lease).sort((a, b) => a.idleSince - b.idleSince);
+    const idle = this.all.filter((tab) => !tab.lease && !tab.closing).sort((a, b) => a.idleSince - b.idleSince);
     const tab = idle[0];
     if (!tab) return false;
+    tab.closing = true;
     try {
-      await browser.windows.remove(tab.windowId);
+      await browser.windows.remove(tab.windowId).catch(() => browser.tabs.remove(tab.id));
+      this.remove(tab.id);
+      return true;
     } catch {
-      try {
-        await browser.tabs.remove(tab.id);
-      } catch {
-        return false;
-      }
+      return false;
+    } finally {
+      tab.closing = false;
     }
-    this.detach(tab.id);
-    return true;
-  }
-
-  private waitAttach(windowId: number, timeout: number): Promise<number> {
-    return new Promise<number>((resolve, reject) => {
-      const waiter: AttachWaiter = {
-        resolve, reject,
-        timer: setTimeout(() => {
-          this.attachWaiters.delete(windowId);
-          reject(new Error('The managed Gemini tab did not open in time.'));
-        }, timeout),
-      };
-      this.attachWaiters.set(windowId, waiter);
-    });
-  }
-
-  private waitNext(tab: PoolTab, timeout: number): Promise<PoolTab> {
-    return new Promise<PoolTab>((resolve, reject) => {
-      const waiter: ReadyWaiter = {
-        resolve, reject,
-        timer: setTimeout(() => {
-          const list = this.readyWaiters.get(tab.id);
-          const index = list?.indexOf(waiter) ?? -1;
-          if (list && index >= 0) list.splice(index, 1);
-          reject(new Error('The Gemini page did not become ready in time.'));
-        }, timeout),
-      };
-      const list = this.readyWaiters.get(tab.id) ?? [];
-      list.push(waiter);
-      this.readyWaiters.set(tab.id, list);
-    });
   }
 }

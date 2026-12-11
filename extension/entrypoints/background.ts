@@ -29,7 +29,7 @@ type Chat = {
   requestId: string;
   connection: Connection;
   tab?: PoolTab;
-  conversationUrl?: string;
+  port?: Browser.runtime.Port;
   running?: boolean;
   timer?: ReturnType<typeof setTimeout>;
 };
@@ -127,7 +127,7 @@ export default defineBackground(() => {
     if (chats.get(chat.requestId) !== chat) return false;
     chats.delete(chat.requestId);
     if (chat.timer !== undefined) clearTimeout(chat.timer);
-    if (chat.tab) pool.release(chat.tab);
+    if (chat.tab) pool.release(chat.tab, chat.requestId);
     void publishStatus();
     return true;
   }
@@ -135,6 +135,13 @@ export default defineBackground(() => {
   function fail(chat: Chat, error: StreamError): void {
     if (!discard(chat)) return;
     transmit(chat.connection, error);
+  }
+
+  function failClosedTab(chat: Chat): void {
+    fail(chat, {
+      type: 'ext:stream_error', requestId: chat.requestId, code: 'gemini_tab_unavailable',
+      message: 'The Gemini tab closed.', httpStatus: 503,
+    });
   }
 
   async function prepare(current: Connection, request: Prepare): Promise<void> {
@@ -151,21 +158,23 @@ export default defineBackground(() => {
       transmit(current, quotaStreamError(requestId, quota));
       return;
     }
-    let target = request.conversationUrl ?? GEMINI_APP;
+    const target = request.conversationUrl ?? GEMINI_APP;
     if (!current.resumeConversations || !isGeminiApp(target)) {
       transmit(current, accessError(requestId, 'unknown'));
       return;
     }
     const chat: Chat = { requestId, connection: current };
     chats.set(requestId, chat);
+    let tab: PoolTab | undefined;
     try {
-      let tab = pool.findIdle(target);
-      if (tab && tab.url !== target) {
-        tab = await pool.navigate(tab, target, NAVIGATION_TIMEOUT);
-      } else if (!tab) {
+      tab = pool.reserveIdle(target, requestId);
+      if (tab) {
+        if (tab.url !== target) await pool.navigate(tab, target, NAVIGATION_TIMEOUT);
+      } else {
         if (pool.size >= maxWarmTabs) await pool.evictIdle();
+        if (chats.get(requestId) !== chat) return;
         if (pool.size >= maxWarmTabs) throw new Error('The managed Gemini tab pool is full.');
-        tab = await pool.create(target, NAVIGATION_TIMEOUT);
+        tab = await pool.create(target, requestId, NAVIGATION_TIMEOUT);
       }
       if (chats.get(requestId) !== chat) return;
       if (quota?.reached) {
@@ -177,8 +186,7 @@ export default defineBackground(() => {
         return;
       }
       if (tab.url !== target && target !== GEMINI_APP) {
-        target = GEMINI_APP;
-        tab = await pool.navigate(tab, target, NAVIGATION_TIMEOUT);
+        await pool.navigate(tab, GEMINI_APP, NAVIGATION_TIMEOUT);
         if (chats.get(requestId) !== chat) return;
         if (!tab.ready?.loggedIn) {
           fail(chat, accessError(requestId, tab.ready?.loginRequired ? 'login_required' : 'unknown'));
@@ -190,13 +198,18 @@ export default defineBackground(() => {
         fail(chat, quotaStreamError(requestId, tab.ready.quota));
         return;
       }
-      tab.lease = requestId;
+      if (!tab.port) throw new Error('The Gemini tab is disconnected.');
       chat.tab = tab;
-      chat.conversationUrl = tab.url;
+      chat.port = tab.port;
       transmit(current, { type: 'ext:chat_ready', requestId, conversationUrl: tab.url });
       void publishStatus();
     } catch {
       fail(chat, accessError(requestId, 'unknown'));
+    } finally {
+      if (tab && !chat.tab) {
+        pool.release(tab, requestId);
+        void publishStatus();
+      }
     }
   }
 
@@ -207,8 +220,8 @@ export default defineBackground(() => {
       return;
     }
     if (chat.running) return;
-    const tab = chat.tab;
-    if (!tab || !pool.all.includes(tab) || tab.ready?.url !== request.conversationUrl) {
+    const { tab, port } = chat;
+    if (!tab || !port || tab.lease !== request.requestId || tab.port !== port || tab.ready?.url !== request.conversationUrl) {
       fail(chat, accessError(request.requestId, 'unknown'));
       return;
     }
@@ -217,7 +230,7 @@ export default defineBackground(() => {
       return;
     }
     chat.running = true;
-    if (!toTab(tab.port, { ...request, type: 'run_chat', env: bootstrapEnv })) {
+    if (!toTab(port, { ...request, type: 'run_chat', env: bootstrapEnv })) {
       fail(chat, accessError(request.requestId, 'unknown'));
       return;
     }
@@ -230,7 +243,7 @@ export default defineBackground(() => {
   function abort(requestId: string): void {
     const chat = chats.get(requestId);
     if (!chat) return;
-    if (chat.running && chat.tab && toTab(chat.tab.port, { type: 'abort_chat', requestId })) {
+    if (chat.running && chat.port && toTab(chat.port, { type: 'abort_chat', requestId })) {
       setTimeout(() => {
         if (!discard(chat)) return;
         transmit(chat.connection, { type: 'ext:request_cancelled', requestId });
@@ -308,7 +321,7 @@ export default defineBackground(() => {
         connection = undefined;
         for (const chat of [...chats.values()]) {
           if (chat.connection !== current) continue;
-          if (chat.running && chat.tab) toTab(chat.tab.port, { type: 'abort_chat', requestId: chat.requestId });
+          if (chat.running && chat.port) toTab(chat.port, { type: 'abort_chat', requestId: chat.requestId });
           discard(chat);
         }
         retry();
@@ -333,23 +346,19 @@ export default defineBackground(() => {
     port.onDisconnect.addListener(() => {
       void browser.runtime.lastError;
       const chat = tab.lease ? chats.get(tab.lease) : undefined;
-      pool.detach(tabId);
-      if (chat && chats.get(chat.requestId) === chat) {
-        fail(chat, {
-          type: 'ext:stream_error', requestId: chat.requestId, code: 'gemini_tab_unavailable',
-          message: 'The Gemini tab closed.', httpStatus: 503,
-        });
-      }
+      pool.disconnect(tab, port);
+      if (chat?.port === port) failClosedTab(chat);
       void publishStatus();
     });
     port.onMessage.addListener((message: FromTab) => {
+      if (tab.port !== port) return;
       if (message.type === 'tab:ready' && message.url.startsWith(GEMINI_PREFIX)) {
         pool.update(tab, message);
         rememberQuota(message.quota, message.loggedIn);
         void publishStatus();
       } else if (message.type === 'tab:event') {
         const chat = chats.get(message.event.requestId);
-        if (!chat || chat.tab !== tab) return;
+        if (!chat || chat.port !== port) return;
         const { event } = message;
         if (event.type === 'ext:stream_delta') {
           transmit(chat.connection, event);
@@ -361,7 +370,12 @@ export default defineBackground(() => {
       }
     });
   });
-  browser.tabs.onRemoved.addListener(() => void publishStatus());
+  browser.tabs.onRemoved.addListener((tabId) => {
+    const tab = pool.remove(tabId);
+    const chat = tab?.lease ? chats.get(tab.lease) : undefined;
+    if (chat && chat.tab === tab) failClosedTab(chat);
+    void publishStatus();
+  });
   browser.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name === CONNECT_ALARM) void connect();
   });
