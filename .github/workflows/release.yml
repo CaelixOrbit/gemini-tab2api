@@ -5,11 +5,35 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
+  build:
+    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: windows
+            goarch: amd64
+            runner: ubuntu-24.04
+          - goos: windows
+            goarch: arm64
+            runner: ubuntu-24.04
+          - goos: darwin
+            goarch: amd64
+            runner: macos-15-intel
+          - goos: darwin
+            goarch: arm64
+            runner: macos-15
+          - goos: linux
+            goarch: amd64
+            runner: ubuntu-24.04
+          - goos: linux
+            goarch: arm64
+            runner: ubuntu-24.04-arm
+
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -22,33 +46,77 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Install Linux build dependencies
+        if: matrix.goos == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libgtk-4-dev libwebkitgtk-6.0-dev libx11-dev
       - run: npm ci --prefix extension
       - run: npm run build --prefix extension
       - run: npm ci --prefix frontend
       - run: npm run build --prefix frontend
-      - name: Build binaries and checksums
+      - name: Build and package
         shell: bash
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
         run: |
           version=${GITHUB_REF_NAME#v}
+          ldflags="-s -w -X github.com/CaelixOrbit/gemini-tab2api/internal/updater.Version=$version"
+          filename="gemini-tab2api-$GOOS-$GOARCH"
           mkdir -p dist
-          for target in windows/amd64 windows/arm64 darwin/amd64 darwin/arm64 linux/amd64 linux/arm64; do
-            goos=${target%/*}
-            goarch=${target#*/}
-            output="dist/gemini-tab2api-$goos-$goarch"
-            build_flags=()
-            ldflags="-s -w -X github.com/CaelixOrbit/gemini-tab2api/internal/updater.Version=${version}"
-            if [[ $goos == windows ]]; then
-              build_flags=(-tags gui)
-              ldflags+=" -H windowsgui"
-              output+=.exe
-            fi
-            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath "${build_flags[@]}" \
-              -ldflags "$ldflags" \
-              -o "$output" .
-          done
-          (cd dist && sha256sum gemini-tab2api-* > checksums.txt)
+
+          case "$GOOS" in
+            windows)
+              CGO_ENABLED=0 go build -trimpath -tags production -ldflags "$ldflags -H windowsgui" \
+                -o "dist/$filename.exe" .
+              ;;
+            linux)
+              mkdir -p package
+              CGO_ENABLED=1 go build -trimpath -tags production -ldflags "$ldflags" \
+                -o package/gemini-tab2api .
+              tar -C package -czf "dist/$filename.tar.gz" gemini-tab2api
+              ;;
+            darwin)
+              bundle="package/Gemini Tab2API.app"
+              mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+              CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=12.0 go build -trimpath -tags production -ldflags "$ldflags" \
+                -o "$bundle/Contents/MacOS/gemini-tab2api" .
+              cp build/darwin/icons.icns "$bundle/Contents/Resources/icons.icns"
+              plist="$bundle/Contents/Info.plist"
+              cp build/darwin/Info.plist "$plist"
+              bundle_version=${version%%[-+]*}
+              /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $bundle_version" "$plist"
+              /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $bundle_version" "$plist"
+              codesign --force --sign - "$bundle"
+              codesign --verify --strict "$bundle"
+              ditto -c -k --keepParent "$bundle" "dist/$filename.zip"
+              ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: dist
+          merge-multiple: true
+      - name: Generate checksums
+        working-directory: dist
+        run: sha256sum gemini-tab2api-* > checksums.txt
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
           files: dist/*
+          fail_on_unmatched_files: true
           generate_release_notes: true

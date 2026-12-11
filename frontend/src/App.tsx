@@ -8,7 +8,7 @@ const connectionStates = {
   extension_disconnected: { title: "等待扩展连接", detail: "开启开发人员模式，加载已解压的扩展，然后刷新 Gemini。", tone: "pending" },
   extension_update_required: { title: "扩展需要重新加载", detail: "重新加载 Gemini Tab2API 扩展，然后刷新 Gemini。", tone: "pending" },
   waiting_for_gemini: { title: "等待 Gemini", detail: "在受管浏览器中打开 Gemini。", tone: "pending" },
-  login_required: { title: "等待登录", detail: "显示受管浏览器并登录 Google 账号。", tone: "pending" },
+  login_required: { title: "等待登录", detail: "在受管浏览器中登录 Google 账号。", tone: "pending" },
   restricted: { title: "账号受限", detail: "在受管浏览器中查看 Gemini 的账号提示。", tone: "error" },
   ready: { title: "网关已就绪", detail: "Gemini 已登录，网关可以接收请求。", tone: "ready" },
   stopped: { title: "网关已停止", detail: "重新启动程序可恢复连接。", tone: "idle" },
@@ -22,6 +22,8 @@ interface DesktopStatus {
   browser: "" | "edge" | "chrome";
   browserVisible: boolean;
   browserAvailable: boolean;
+  browserWindowControls: boolean;
+  closeToTray: boolean;
   extensionPath: string;
   error: string;
 }
@@ -33,6 +35,8 @@ const initialStatus: DesktopStatus = {
   browser: "",
   browserVisible: false,
   browserAvailable: false,
+  browserWindowControls: false,
+  closeToTray: false,
   extensionPath: "",
   error: "",
 };
@@ -107,6 +111,10 @@ function App() {
   const state = statusUnavailable ? connectionStates.error : connectionStates[status.state];
   const browserName = status.browser ? browserNames[status.browser] : "";
   const canControlBrowser = status.browserAvailable && !statusUnavailable && !busy;
+  const windowHint = status.closeToTray
+    ? "关闭窗口后，可通过托盘或菜单栏的应用图标重新打开。"
+    : "最小化窗口后网关会继续运行，关闭窗口会退出程序。";
+  const quitFailure = status.closeToTray ? "无法退出，请通过托盘或菜单栏退出。" : "无法退出，请关闭窗口。";
   const canCopyCredentials = Boolean(status.address) && !statusUnavailable && !busy;
   const showExtensionCopy = status.state === "extension_disconnected" && Boolean(status.extensionPath) && !statusUnavailable;
 
@@ -145,25 +153,31 @@ function App() {
             </button>
           )}
         </div>
-        <div className="browser-controls">
-          {browserName && <span className="browser-name">{browserName}</span>}
-          <button
-            className="button button-show"
-            type="button"
-            disabled={!canControlBrowser}
-            onClick={() => void perform("SetBrowserVisible", "已显示浏览器。", "无法显示浏览器。", true)}
-          >
-            显示浏览器
-          </button>
-          <button
-            className="button button-hide"
-            type="button"
-            disabled={!canControlBrowser || !status.browserVisible}
-            onClick={() => void perform("SetBrowserVisible", "已收起浏览器。", "无法收起浏览器。", false)}
-          >
-            收起浏览器
-          </button>
-        </div>
+        {(browserName || status.browserWindowControls) && (
+          <div className="browser-controls">
+            {browserName && <span className="browser-name">{browserName}</span>}
+            {status.browserWindowControls && (
+              <>
+                <button
+                  className="button button-show"
+                  type="button"
+                  disabled={!canControlBrowser}
+                  onClick={() => void perform("SetBrowserVisible", "已显示浏览器。", "无法显示浏览器。", true)}
+                >
+                  显示浏览器
+                </button>
+                <button
+                  className="button button-hide"
+                  type="button"
+                  disabled={!canControlBrowser || !status.browserVisible}
+                  onClick={() => void perform("SetBrowserVisible", "已收起浏览器。", "无法收起浏览器。", false)}
+                >
+                  收起浏览器
+                </button>
+              </>
+            )}
+          </div>
+        )}
       </section>
 
       <section className="credentials-section" aria-labelledby="credentials-title">
@@ -202,13 +216,13 @@ function App() {
 
       <footer className="page-footer">
         <p className="feedback" data-error={feedback?.error || undefined} role="status">
-          {feedback?.message || "关闭窗口后，可从系统托盘重新打开。"}
+          {feedback?.message || (status.mode && windowHint)}
         </p>
         <button
           className="button button-quit"
           type="button"
           disabled={busy}
-          onClick={() => void perform("Quit", "正在退出。", "无法退出，请从系统托盘退出。")}
+          onClick={() => void perform("Quit", "正在退出。", quitFailure)}
         >
           退出程序
         </button>
