@@ -3,7 +3,7 @@
 #
 # The lines below are called `modelines`. See `:help modeline`
 
-name: "gemini-tab2api.exe"
+name: "gemini-tab2api"
 arch: ${GOARCH}
 platform: "linux"
 version: "0.1.0"
@@ -17,12 +17,12 @@ license: "MIT"
 release: "1"
 
 contents:
-  - src: "./bin/gemini-tab2api.exe"
-    dst: "/usr/local/bin/gemini-tab2api.exe"
-  - src: "./build/appicon.png"
-    dst: "/usr/share/icons/hicolor/128x128/apps/gemini-tab2api.exe.png"
-  - src: "./build/linux/gemini-tab2api.exe.desktop"
-    dst: "/usr/share/applications/gemini-tab2api.exe.desktop"
+  - src: "./bin/gemini-tab2api"
+    dst: "/usr/local/bin/gemini-tab2api"
+  - src: "./extension/public/icon/128.png"
+    dst: "/usr/share/icons/hicolor/128x128/apps/com.caelix.geminitab2api.png"
+  - src: "./build/linux/com.caelix.geminitab2api.desktop"
+    dst: "/usr/share/applications/com.caelix.geminitab2api.desktop"
 
 # Default dependencies for the GTK4 + WebKitGTK 6.0 stack (Ubuntu 24.04+ / Debian 13+)
 depends:

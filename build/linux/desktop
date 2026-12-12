@@ -1,13 +1,9 @@
 [Desktop Entry]
 Version=1.0
-Name=My Product
-Comment=A gemini-tab2api application
-# The Exec line includes %u to pass the URL to the application
-Exec=/usr/local/bin/gemini-tab2api.exe %u
+Name=Gemini Tab2API
+Exec=gemini-tab2api
 Terminal=false
 Type=Application
-Icon=gemini-tab2api.exe
+Icon=com.caelix.geminitab2api
 Categories=Utility;
-StartupWMClass=gemini-tab2api.exe
-
- 
+StartupWMClass=com.caelix.geminitab2api

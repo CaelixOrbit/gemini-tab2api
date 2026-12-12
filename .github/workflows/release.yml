@@ -8,7 +8,49 @@ permissions:
   contents: read
 
 jobs:
+  icons:
+    name: Generate release icons
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Generate PNG, ICO, ICNS and Windows resources
+        shell: bash
+        run: |
+          icon_tools="$RUNNER_TEMP/icon-tools"
+          mkdir -p "$icon_tools/bin"
+          npm install --prefix "$icon_tools" --no-save --no-package-lock --no-audit --no-fund --include=optional sharp@0.34.5
+          NODE_PATH="$icon_tools/node_modules" node build/generate-icons.cjs
+
+          wails_version=$(go list -m -f '{{.Version}}' github.com/wailsapp/wails/v3)
+          CGO_ENABLED=0 GOBIN="$icon_tools/bin" go install -tags purego "github.com/wailsapp/wails/v3/cmd/wails3@$wails_version"
+          wails3="$icon_tools/bin/wails3"
+          "$wails3" generate icons -input build/appicon.png \
+            -windowsfilename build/windows/icon.ico -macfilename build/darwin/icons.icns \
+            -sizes 256,128,64,48,32,24,16
+          for arch in amd64 arm64; do
+            "$wails3" generate syso -arch "$arch" -icon build/windows/icon.ico \
+              -manifest build/windows/wails.exe.manifest -out "wails_windows_$arch.syso"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-icons
+          path: |
+            assets/tray/*.png
+            build/appicon.png
+            build/darwin/icons.icns
+            build/windows/icon.ico
+            extension/public/icon/*.png
+            wails_windows_*.syso
+          if-no-files-found: error
+
   build:
+    needs: icons
     name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -36,9 +78,13 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-icons
+          path: .
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: '22'
           cache: npm
           cache-dependency-path: |
             extension/package-lock.json
@@ -69,6 +115,7 @@ jobs:
 
           case "$GOOS" in
             windows)
+              test -s "wails_windows_$GOARCH.syso"
               CGO_ENABLED=0 go build -trimpath -tags production -ldflags "$ldflags -H windowsgui" \
                 -o "dist/$filename.exe" .
               ;;
@@ -76,7 +123,10 @@ jobs:
               mkdir -p package
               CGO_ENABLED=1 go build -trimpath -tags production -ldflags "$ldflags" \
                 -o package/gemini-tab2api .
-              tar -C package -czf "dist/$filename.tar.gz" gemini-tab2api
+              app_id=com.caelix.geminitab2api
+              install -Dm644 build/linux/desktop "package/share/applications/$app_id.desktop"
+              install -Dm644 extension/public/icon/128.png "package/share/icons/hicolor/128x128/apps/$app_id.png"
+              tar -C package -czf "dist/$filename.tar.gz" gemini-tab2api share
               ;;
             darwin)
               bundle="package/Gemini Tab2API.app"
