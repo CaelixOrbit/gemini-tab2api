@@ -122,8 +122,7 @@ func (s *Service) Status() Status {
 
 	select {
 	case <-session.browser.Done():
-		status.State = "stopped"
-		status.Address = ""
+		status.State = "browser_stopped"
 		status.BrowserAvailable = false
 		status.BrowserVisible = false
 		return status

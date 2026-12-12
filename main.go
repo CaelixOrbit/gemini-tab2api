@@ -163,14 +163,6 @@ func run(ctx context.Context, dev bool, browserOverride string, session *desktop
 	}
 	session.BrowserStarted(managed)
 	log.Printf("gateway event=managed_browser_started browser=%s", kind)
-	defer func() {
-		reason := "browser_exit"
-		if ctx.Err() != nil {
-			reason = "shutdown"
-		}
-		log.Printf("gateway event=managed_browser_ended browser=%s reason=%s", kind, reason)
-	}()
-
 	if browserWindowControls && (cfg.BrowserMode == "hidden" || cfg.BrowserMode == "visible") {
 		hidden := cfg.BrowserMode == "hidden"
 		go func() {
@@ -191,11 +183,18 @@ func run(ctx context.Context, dev bool, browserOverride string, session *desktop
 			}
 		}()
 	}
+	reason := "shutdown"
 	select {
 	case <-ctx.Done():
 	case <-managed.Done():
+		reason = "browser_exit"
+		server.NotifyBrowserStopped()
 	}
-	return managed.Close()
+	closeErr := managed.Close()
+	log.Printf("gateway event=managed_browser_ended browser=%s reason=%s", kind, reason)
+
+	<-ctx.Done()
+	return closeErr
 }
 
 func embeddedExtensionID(assets fs.FS) (string, error) {
