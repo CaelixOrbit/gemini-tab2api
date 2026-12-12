@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"runtime"
 	"sync"
+	"time"
 
 	"github.com/CaelixOrbit/gemini-tab2api/internal/desktop"
 	"github.com/CaelixOrbit/gemini-tab2api/internal/env"
@@ -17,6 +18,7 @@ import (
 )
 
 const (
+	appName               = "Gemini Tab2API"
 	browserWindowControls = runtime.GOOS == "windows"
 	closeToTray           = browserWindowControls || runtime.GOOS == "darwin"
 )
@@ -24,8 +26,52 @@ const (
 //go:embed all:frontend/dist
 var desktopAssets embed.FS
 
-//go:embed extension/public/icon/48.png
+//go:embed build/appicon.png
 var desktopIcon []byte
+
+//go:embed assets/tray/default.png
+var trayDefaultIcon []byte
+
+//go:embed assets/tray/ready.png
+var trayReadyIcon []byte
+
+//go:embed assets/tray/warning.png
+var trayWarningIcon []byte
+
+//go:embed assets/tray/error.png
+var trayErrorIcon []byte
+
+const (
+	trayBadgeDefault = iota
+	trayBadgeReady
+	trayBadgeWarning
+	trayBadgeError
+)
+
+var trayIcons = [...][]byte{
+	trayBadgeDefault: trayDefaultIcon,
+	trayBadgeReady:   trayReadyIcon,
+	trayBadgeWarning: trayWarningIcon,
+	trayBadgeError:   trayErrorIcon,
+}
+
+type trayPresentation struct {
+	badge int
+	label string
+}
+
+var trayPresentations = map[string]trayPresentation{
+	"starting":                  {trayBadgeDefault, "正在启动"},
+	"extension_disconnected":    {trayBadgeWarning, "扩展未连接"},
+	"extension_update_required": {trayBadgeWarning, "扩展需要重载"},
+	"browser_stopped":           {trayBadgeWarning, "受管浏览器已关闭"},
+	"waiting_for_gemini":        {trayBadgeDefault, "正在检测 Gemini"},
+	"login_required":            {trayBadgeWarning, "Gemini 待登录"},
+	"restricted":                {trayBadgeError, "Gemini 账号受限"},
+	"ready":                     {trayBadgeReady, "服务就绪"},
+	"stopped":                   {trayBadgeDefault, "网关已停止"},
+	"error":                     {trayBadgeError, "网关启动失败"},
+}
 
 func runApp(ctx context.Context, dev bool, browserOverride string) error {
 	assets, err := fs.Sub(desktopAssets, "frontend/dist")
@@ -49,12 +95,13 @@ func runApp(ctx context.Context, dev bool, browserOverride string) error {
 	}
 
 	app := application.New(application.Options{
-		Name: "Gemini Tab2API",
+		Name: appName,
 		Icon: desktopIcon,
 		Assets: application.AssetOptions{
 			Handler: application.BundledAssetFileServer(assets),
 		},
 		Windows:                     application.WindowsOptions{DisableQuitOnLastWindowClosed: closeToTray},
+		Linux:                       application.LinuxOptions{ApplicationID: "com.caelix.geminitab2api"},
 		DisableDefaultSignalHandler: true,
 	})
 	// Finish gateway cleanup before native termination, including AppKit's quit path.
@@ -84,7 +131,7 @@ func runApp(ctx context.Context, dev bool, browserOverride string) error {
 
 	window := app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name:             "main",
-		Title:            "Gemini Tab2API",
+		Title:            appName,
 		Width:            820,
 		Height:           540,
 		MinWidth:         680,
@@ -99,7 +146,7 @@ func runApp(ctx context.Context, dev bool, browserOverride string) error {
 				window.Hide()
 			}
 		})
-		setupTray(app, window, service)
+		setupTray(ctx, app, window, service)
 	}
 
 	err = app.Run()
@@ -107,7 +154,7 @@ func runApp(ctx context.Context, dev bool, browserOverride string) error {
 	return err
 }
 
-func setupTray(app *application.App, window *application.WebviewWindow, service *desktop.Service) {
+func setupTray(ctx context.Context, app *application.App, window *application.WebviewWindow, service *desktop.Service) {
 	showWindow := func() {
 		window.Show()
 		if window.IsMinimised() {
@@ -140,8 +187,56 @@ func setupTray(app *application.App, window *application.WebviewWindow, service 
 	menu.Add("退出").OnClick(func(*application.Context) { service.Quit() })
 
 	tray := app.SystemTray.New()
-	tray.SetIcon(desktopIcon)
+	tray.SetIcon(trayDefaultIcon)
 	tray.SetMenu(menu)
-	tray.SetTooltip("Gemini Tab2API")
+	tray.SetTooltip(appName + " · " + trayPresentations["starting"].label)
 	tray.OnClick(showWindow)
+
+	app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
+		go watchTrayStatus(ctx, app.Context(), tray, service)
+	})
+}
+
+func watchTrayStatus(ctx, appCtx context.Context, tray *application.SystemTray, service *desktop.Service) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+
+	state := "starting"
+	badge := trayBadgeDefault
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-appCtx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		next := service.Status().State
+		if next == state {
+			continue
+		}
+		state = next
+		presentation := trayPresentations[state]
+		badgeChanged := badge != presentation.badge
+		badge = presentation.badge
+		tooltip := appName
+		if presentation.label != "" {
+			tooltip += " · " + presentation.label
+		}
+
+		if ctx.Err() != nil || appCtx.Err() != nil {
+			return
+		}
+		// Posting keeps the watcher independent of the native shutdown loop.
+		application.InvokeAsync(func() {
+			if ctx.Err() != nil || appCtx.Err() != nil {
+				return
+			}
+			if badgeChanged {
+				tray.SetIcon(trayIcons[presentation.badge])
+			}
+			tray.SetTooltip(tooltip)
+		})
+	}
 }
