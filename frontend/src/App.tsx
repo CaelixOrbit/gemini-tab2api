@@ -5,10 +5,12 @@ import { BrandLogo, BrowserLogo, Icon } from "./DesktopIcons";
 const desktopService = "github.com/CaelixOrbit/gemini-tab2api/internal/desktop.Service.";
 const themeStorageKey = "tab2api-theme";
 const maskedKey = "••••••••••••";
+const restartBrowserHint = "退出程序后重新打开，即可恢复受管浏览器。";
 
 const healthByState = {
   starting: { text: "正在启动", tone: "loading" },
   extension_disconnected: { text: "扩展未连接", tone: "warning" },
+  browser_stopped: { text: "受管浏览器已关闭", tone: "warning" },
   extension_update_required: { text: "扩展需要重载", tone: "warning" },
   waiting_for_gemini: { text: "正在检测 Gemini", tone: "loading" },
   login_required: { text: "Gemini 待登录", tone: "warning" },
@@ -106,7 +108,8 @@ function linkStages(status: DesktopStatus, unavailable: boolean): Record<"gatewa
   } else if (status.state === "error" || status.state === "stopped") {
     gateway = healthByState[status.state];
   } else if (status.address) {
-    gateway = { text: "可用（" + new URL(status.address).host + "）", tone: "ready" };
+    const label = status.state === "browser_stopped" ? "运行中" : "可用";
+    gateway = { text: label + "（" + new URL(status.address).host + "）", tone: "ready" };
   } else {
     gateway = healthByState.starting;
   }
@@ -122,6 +125,8 @@ function linkStages(status: DesktopStatus, unavailable: boolean): Record<"gatewa
       return { gateway, extension: { text: "未连接", tone: "warning" }, gemini: waitingForExtension };
     case "extension_update_required":
       return { gateway, extension: { text: "需重新加载", tone: "warning" }, gemini: waitingForExtension };
+    case "browser_stopped":
+      return { gateway, extension: { text: "已断开", tone: "warning" }, gemini: { text: "不可用", tone: "muted" } };
   }
 
   const extension: Stage = { text: "已连接", tone: "ready" };
@@ -232,6 +237,11 @@ function OverviewNotice({ status, actions }: { status: DesktopStatus; actions: A
         detail = <>在受管浏览器打开 {setupPage(status.browser)}，重新加载 Gemini Tab2API 扩展，再刷新 Gemini。</>;
         tone = "warning";
         break;
+      case "browser_stopped":
+        title = "受管浏览器已关闭";
+        detail = restartBrowserHint;
+        tone = "warning";
+        break;
       case "login_required":
         title = "登录 Gemini";
         detail = "在受管浏览器中登录 Google 账号，网关会自动检测登录状态。";
@@ -323,6 +333,8 @@ function Readout({ id, label, value, placeholder, children, showFolder = false }
 
 function BrowserPage({ status, actions, extension }: { status: DesktopStatus; actions: Actions; extension: Stage }) {
   const browser = status.browserAvailable ? status.browser : "";
+  const browserStopped = status.state === "browser_stopped";
+  const browserName = browser ? browserNames[browser] : "未启动";
   return (
     <>
       <Card title="受管浏览器">
@@ -330,7 +342,7 @@ function BrowserPage({ status, actions, extension }: { status: DesktopStatus; ac
           <div className="browser-identity">
             <div className="browser-symbol"><BrowserLogo browser={browser} /></div>
             <div className="browser-label">
-              <strong>{browser ? browserNames[browser] : "未启动"}</strong>
+              <strong>{browserStopped ? "已关闭" : browserName}</strong>
               {browser && status.browserWindowControls && (
                 <span className="pill" data-tone={status.browserVisible ? "loading" : "muted"}>
                   {status.browserVisible ? "窗口已显示" : "后台运行中"}
@@ -352,7 +364,10 @@ function BrowserPage({ status, actions, extension }: { status: DesktopStatus; ac
         <Readout id="extension-path" label="扩展目录路径" value={status.extensionPath} placeholder="等待扩展解包" showFolder>
           <CopyButton target="extension" enabled={Boolean(status.extensionPath)} actions={actions} label="复制扩展路径" />
         </Readout>
-        <p className="inline-note">在受管浏览器打开 {setupPage(status.browser)}。首次使用时启用开发者模式并加载已解压的扩展。升级后点击扩展卡片上的重新加载按钮，再刷新 Gemini。</p>
+        <p className="inline-note">{browserStopped
+          ? restartBrowserHint
+          : <>在受管浏览器打开 {setupPage(status.browser)}。首次使用时启用开发者模式并加载已解压的扩展。升级后点击扩展卡片上的重新加载按钮，再刷新 Gemini。</>}
+        </p>
       </Card>
     </>
   );
@@ -376,8 +391,8 @@ function SettingsPage({ status, actions }: { status: DesktopStatus; actions: Act
           <div className="window-help">
             <Icon name="info" size={16} />
             <p>{status.closeToTray
-              ? "关闭面板后网关会继续运行，可通过托盘或菜单栏的应用图标重新打开。点击左下角「退出程序」可停止网关。"
-              : "最小化面板可让网关继续运行。关闭面板或点击「退出程序」会停止网关。"}
+              ? "启动程序时会启动网关。最小化或关闭面板后，网关继续运行，可通过托盘或菜单栏重新打开面板。退出程序时网关停止。"
+              : "启动程序时会启动网关。最小化面板后，网关继续运行。关闭面板或点击「退出程序」将退出程序并停止网关。"}
             </p>
           </div>
         </Card>
