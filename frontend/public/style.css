@@ -57,7 +57,6 @@ svg { flex: none; }
   --secondary: #d4d4d8;
   --muted: #a1a1aa;
   --faint: #92929b;
-  --brand: #3b82f6;
   --accent: #93c5fd;
   --blue: #2563eb;
   --blue-hover: #1d4ed8;
@@ -93,7 +92,6 @@ svg { flex: none; }
   --secondary: #3f3f46;
   --muted: #52525b;
   --faint: #64646d;
-  --brand: #2563eb;
   --accent: #1d4ed8;
   --ready: #047857;
   --warning: #92400e;
@@ -160,6 +158,7 @@ svg { flex: none; }
 }
 
 .brand-logo {
+  flex: none;
   width: 24px;
   height: 24px;
 }

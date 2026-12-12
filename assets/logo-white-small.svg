@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48" fill="none" role="img" aria-labelledby="tab2api-white-small-title">
+  <title id="tab2api-white-small-title">Tab2API - White Filled Tab, small sizes</title>
+  <defs>
+    <linearGradient id="base" gradientUnits="objectBoundingBox" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0D99DE"/>
+      <stop offset="0.5" stop-color="#3976EA"/>
+      <stop offset="1" stop-color="#7752DA"/>
+    </linearGradient>
+    <linearGradient id="star" gradientUnits="objectBoundingBox" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#06B2E9"/>
+      <stop offset="0.3333333333333333" stop-color="#3281F3"/>
+      <stop offset="0.6666666666666666" stop-color="#6158ED"/>
+      <stop offset="1" stop-color="#A942E2"/>
+    </linearGradient>
+    <linearGradient id="arrow" gradientUnits="objectBoundingBox" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#149FDC"/>
+      <stop offset="1" stop-color="#3163E3"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(24 24) scale(1.19) translate(-24.2 -25.5)">
+    <path id="small-browser-tab" d="M7.5 15a4.5 4.5 0 0 1 4.5-4.5h7.3c1.83 0 2.97.85 3.8 2.55l.78 1.57a2.16 2.16 0 0 0 1.94 1.13h11.43a4.5 4.5 0 0 1 4.5 4.5V36a4.5 4.5 0 0 1-4.5 4.5H12A4.5 4.5 0 0 1 7.5 36Z" fill="#FFFFFF" stroke="url(#base)" stroke-width="2.8" stroke-linejoin="round"/>
+    <path id="small-sparkle" d="M15.5 20.55c.49 0 .75.25.89.75 1.13 4.13 2.36 5.36 5.62 6.27.51.15.79.43.79.93s-.28.78-.79.93c-3.26.91-4.49 2.14-5.62 6.27-.14.5-.4.75-.89.75s-.75-.25-.89-.75c-1.13-4.13-2.36-5.36-5.62-6.27-.51-.15-.79-.43-.79-.93s.28-.78.79-.93c3.26-.91 4.49-2.14 5.62-6.27.14-.5.4-.75.89-.75Z" transform="translate(16.63 28.5) scale(0.9041095890410958 0.830188679245283) translate(-15.5 -28.5)" fill="url(#star)"/>
+    <path id="small-api-slash" d="m28 23.4-3.35 10.2" stroke="#4D68E5" stroke-width="3.1" stroke-linecap="round"/>
+    <path id="small-api-chevron" d="m33.4 24.35 4.35 4.15-4.35 4.15" stroke="url(#arrow)" stroke-width="3.1" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

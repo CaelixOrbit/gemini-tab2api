@@ -1,3 +1,5 @@
+import brandLogo from "../../assets/logo-small.svg";
+
 const paths = {
   activity: <path d="M22 12h-4l-3 8L9 4l-3 8H2" />,
   globe: <><circle cx="12" cy="12" r="10" /><path d="M2 12h20M12 2a15 15 0 0 1 0 20 15 15 0 0 1 0-20Z" /></>,
@@ -29,15 +31,7 @@ export function Icon({ name, size = 16 }: { name: keyof typeof paths; size?: num
 }
 
 export function BrandLogo() {
-  return (
-    <svg aria-hidden="true" className="brand-logo" viewBox="0 0 24 24" fill="none">
-      <rect x="2" y="3" width="20" height="18" rx="4.5" fill="var(--brand)" />
-      <path d="M2 8.5H22" stroke="white" strokeOpacity="0.22" strokeWidth="1.5" />
-      <circle cx="5.5" cy="5.8" r="1" fill="white" fillOpacity="0.85" />
-      <circle cx="8.5" cy="5.8" r="1" fill="white" fillOpacity="0.45" />
-      <path d="M8.5 13L11 15.5L8.5 18M12.5 17.5H16" stroke="white" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
+  return <img className="brand-logo" src={brandLogo} alt="" width={24} height={24} draggable={false} />;
 }
 
 export function BrowserLogo({ browser }: { browser: "" | "edge" | "chrome" }) {

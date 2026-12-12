@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none" role="img" aria-labelledby="tab2api-outline-title">
+  <title id="tab2api-outline-title">Tab2API - Outline Tab</title>
+  <defs>
+    <linearGradient id="base" gradientUnits="objectBoundingBox" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0D99DE"/>
+      <stop offset="0.5" stop-color="#3976EA"/>
+      <stop offset="1" stop-color="#7752DA"/>
+    </linearGradient>
+    <linearGradient id="star" gradientUnits="objectBoundingBox" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#06B2E9"/>
+      <stop offset="0.3333333333333333" stop-color="#3281F3"/>
+      <stop offset="0.6666666666666666" stop-color="#6158ED"/>
+      <stop offset="1" stop-color="#A942E2"/>
+    </linearGradient>
+    <linearGradient id="arrow" gradientUnits="objectBoundingBox" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#149FDC"/>
+      <stop offset="1" stop-color="#3163E3"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(64 64) scale(1.21) translate(-64.25 -65)">
+    <path id="browser-tab" d="M17.5 37a13 13 0 0 1 13-13h22.1c5.46 0 9.23 2.76 11.7 7.65l2.28 4.56c1.28 2.56 3.18 3.79 6.12 3.79h27.05A11.25 11.25 0 0 1 111 51.25V93a13 13 0 0 1-13 13H30.5a13 13 0 0 1-13-13Z" fill="none" stroke="url(#base)" stroke-width="5.6" stroke-linejoin="round"/>
+    <path id="tab-mark" d="M31.5 34h20" stroke="#2486E4" stroke-width="5" stroke-linecap="round"/>
+    <path id="sparkle" d="M43 51.8c1.17 0 1.94.81 2.26 2.12 2.49 10.05 6.44 13.47 16.22 16.79C62.8 71.15 63.6 71.93 63.6 73s-.8 1.85-2.12 2.29c-9.78 3.32-13.73 6.74-16.22 16.79C44.94 93.39 44.17 94.2 43 94.2s-1.94-.81-2.26-2.12c-2.49-10.05-6.44-13.47-16.22-16.79-1.32-.44-2.12-1.22-2.12-2.29s.8-1.85 2.12-2.29c9.78-3.32 13.73-6.74 16.22-16.79.32-1.31 1.09-2.12 2.26-2.12Z" transform="translate(43 73) scale(0.7572815533980581 0.7358490566037736) translate(-43 -73)" fill="url(#star)"/>
+    <path id="api-slash" d="m74.6 60.3-9.2 25.4" stroke="#4D68E5" stroke-width="6.4" stroke-linecap="round"/>
+    <path id="api-chevron" d="m88.5 61.5 13 11.5-13 11.5" stroke="url(#arrow)" stroke-width="6.4" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>
