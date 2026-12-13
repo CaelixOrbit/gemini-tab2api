@@ -6,7 +6,16 @@ export const levels = {
   ERROR: { text: "错误", tone: "error" },
 } as const;
 
+const stages: Record<string, string> = {
+  page_ready: "页面就绪", editor: "查找编辑器", model: "选择模型", effort: "设置思考档位",
+  attachments: "处理附件", input: "填写输入框", send_button: "等待发送按钮",
+  click: "点击发送", wait_response: "等待响应", receiving: "接收回复",
+};
+
 const labels: Record<string, string> = {
+  last_stage: "最近页面阶段", visibility: "页面可见性", focused: "页面有焦点",
+  first_progress_ms: "首次进度延迟", retry_after_ms: "重启等待时间",
+  ...Object.fromEntries(Object.entries(stages).map(([stage, label]) => ["stage_" + stage + "_ms", label + "耗时"])),
   event: "事件", time: "原始时间", level: "级别", env: "环境", browser: "浏览器",
   port: "监听端口", reset_at: "额度恢复时间（本地）",
   request_id: "请求 ID", connection_id: "连接 ID", outcome: "结果", phase: "处理阶段",
@@ -50,6 +59,8 @@ const units: Record<string, string> = {
 function describe(key: string, value: string | boolean | number) {
   if (typeof value === "boolean") return value ? "是" : "否";
   if (key === "reset_at") return new Date(Number(value)).toLocaleString("zh-CN", { hour12: false });
+  if (key === "last_stage") return stages[value];
+  if (key === "visibility") return value === "visible" ? "可见" : "隐藏";
   if (key.endsWith("_ms")) return value + " 毫秒";
   if (units[key]) return value + " " + units[key];
   if (value === "-") return "无";

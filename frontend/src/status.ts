@@ -1,12 +1,13 @@
 import type { ConnectionState, DesktopStatus, Stage } from "./types";
 
 export const maskedKey = "••••••••••••";
-export const restartBrowserHint = "退出程序后重新打开，即可恢复受管浏览器。";
+export const restartBrowserHint = "网关仍在运行，Chromium 会自动重新启动并连接扩展。";
 
 const healthByState: Record<ConnectionState, Stage> = {
   starting: { text: "正在启动", tone: "loading" },
   extension_disconnected: { text: "扩展未连接", tone: "warning" },
-  browser_stopped: { text: "受管浏览器已关闭", tone: "warning" },
+  browser_restarting: { text: "正在重启 Chromium", tone: "loading" },
+  browser_start_failed: { text: "Chromium 启动失败", tone: "error" },
   extension_update_required: { text: "扩展需要重载", tone: "warning" },
   waiting_for_gemini: { text: "正在检测 Gemini", tone: "loading" },
   login_required: { text: "Gemini 待登录", tone: "warning" },
@@ -37,7 +38,7 @@ export function linkStages(status: DesktopStatus, unavailable: boolean): Record<
   } else if (status.state === "error" || status.state === "stopped") {
     gateway = healthByState[status.state];
   } else if (status.address) {
-    const label = status.state === "browser_stopped" ? "运行中" : "可用";
+    const label = status.state === "browser_restarting" || status.state === "browser_start_failed" ? "运行中" : "可用";
     gateway = { text: label + "（" + new URL(status.address).host + "）", tone: "ready" };
   } else {
     gateway = healthByState.starting;
@@ -57,7 +58,9 @@ export function linkStages(status: DesktopStatus, unavailable: boolean): Record<
       return { gateway, extension: { text: "未连接", tone: "warning" }, gemini: waitingForExtension };
     case "extension_update_required":
       return { gateway, extension: { text: "需重新加载", tone: "warning" }, gemini: waitingForExtension };
-    case "browser_stopped":
+    case "browser_restarting":
+      return { gateway, extension: { text: "等待浏览器重启", tone: "loading" }, gemini: waitingForExtension };
+    case "browser_start_failed":
       return { gateway, extension: { text: "已断开", tone: "warning" }, gemini: { text: "不可用", tone: "muted" } };
   }
 

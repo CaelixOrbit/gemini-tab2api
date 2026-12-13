@@ -47,6 +47,9 @@ type extensionMessage struct {
 	AvailableModels []string     `json:"availableModels"`
 	RequestID       string       `json:"requestId"`
 	ConversationURL string       `json:"conversationUrl"`
+	Stage           string       `json:"stage"`
+	Visibility      string       `json:"visibility"`
+	Focused         *bool        `json:"focused"`
 	Channel         string       `json:"channel"`
 	Delta           string       `json:"delta"`
 	Code            string       `json:"code"`

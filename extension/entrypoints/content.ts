@@ -1,7 +1,8 @@
 import type { Browser } from 'wxt/browser';
 import { createChatRunner } from '../lib/chat-runner';
 import * as dom from '../lib/gemini-dom';
-import { availableModels as probeModels, canProbeModels } from '../lib/gemini-models';
+import { visibleModels, modelPickerReady } from '../lib/gemini-models';
+import { bindClock, delay } from '../lib/tab-clock';
 import { isGeminiApp, TAB_PORT, type FromTab, type QuotaStatus, type ToTab } from '../lib/protocol';
 
 type Port = Browser.runtime.Port;
@@ -18,8 +19,8 @@ export default defineContentScript({
     let lastReport = '';
     let clearQuota: { url: string; confirmed: boolean } | undefined;
     let availableModels: string[] | undefined;
-    let probed = false;
-    let probe: { controller: AbortController; done: Promise<void> } | undefined;
+    let readinessTimer: Promise<void> | undefined;
+    const readinessDeadline = performance.now() + 15_000;
 
     function send(message: FromTab, target = port) {
       if (!target || target !== port) return;
@@ -38,11 +39,11 @@ export default defineContentScript({
       }
       if (clearQuota?.url !== url) {
         const candidate = clearQuota = { url, confirmed: false };
-        setTimeout(() => {
+        void delay(250).then(() => {
           if (clearQuota !== candidate) return;
           clearQuota = { url, confirmed: true };
           reportReady();
-        }, 250);
+        });
       }
       if (clearQuota.confirmed) return quota;
     }
@@ -53,14 +54,19 @@ export default defineContentScript({
       const quota = quotaForStatus(url);
       const loggedIn = dom.isLoggedIn();
       const loginRequired = !loggedIn && dom.hasLoginPrompt();
-      if (!loggedIn && (runner.busy || probe) && !loginRequired) return;
-      if (!loggedIn) {
-        availableModels = undefined;
-        probed = false;
-        probe?.controller.abort();
+      if (!loggedIn && runner.busy && !loginRequired) return;
+      if (!loggedIn) availableModels = undefined;
+      else availableModels = visibleModels() ?? availableModels;
+      // A new conversation can render the editor before the picker becomes interactive.
+      const pageReady = loggedIn && !!dom.readyEditor() && modelPickerReady();
+      if (!pageReady && !loginRequired && !runner.busy && performance.now() < readinessDeadline) {
+        readinessTimer ??= delay(250).then(() => {
+          readinessTimer = undefined;
+          reportReady();
+        });
       }
       const message = {
-        type: 'tab:ready', url, loggedIn, resumeConversations: true,
+        type: 'tab:ready', url, loggedIn, pageReady, resumeConversations: true,
         ...(loginRequired ? { loginRequired } : {}),
         ...(quota ? { quota } : {}),
         ...(availableModels !== undefined ? { availableModels } : {}),
@@ -70,24 +76,9 @@ export default defineContentScript({
         send(message);
         lastReport = report;
       }
-      if (port && loggedIn && !quota?.reached && isGeminiApp(url) && !runner.busy && !probe && !probed && canProbeModels()) {
-        probed = true;
-        const controller = new AbortController();
-        const done = probeModels(controller.signal).then((models) => {
-          if (!controller.signal.aborted) availableModels = models;
-        }).catch(() => {}).finally(() => {
-          probe = undefined;
-          reportReady();
-        });
-        probe = { controller, done };
-      }
     }
 
-    const runner = createChatRunner(send, reportReady, () => {
-      if (!probe) return;
-      probe.controller.abort();
-      return probe.done.then(() => { probed = availableModels !== undefined; });
-    });
+    const runner = createChatRunner(send, reportReady);
 
     function retry() {
       setTimeout(connect, retryDelay);
@@ -113,6 +104,7 @@ export default defineContentScript({
         if (performance.now() - connectedAt >= 1_000) retryDelay = 250;
         retry();
       });
+      bindClock(connection);
       connection.onMessage.addListener((message: ToTab) => {
         if (port !== connection) return;
         if (message.type === 'check_quota') {
@@ -126,18 +118,20 @@ export default defineContentScript({
       reportReady();
     }
 
-    let reportTimer: ReturnType<typeof setTimeout> | undefined;
+    let reportTimer: Promise<void> | undefined;
     const observer = new MutationObserver(() => {
-      reportTimer ??= setTimeout(() => {
+      reportTimer ??= delay(50).then(() => {
         reportTimer = undefined;
         reportReady();
-      }, 50);
+      });
     });
     observer.observe(document, {
       childList: true, subtree: true, characterData: true, attributes: true,
-      attributeFilter: ['class', 'style', 'hidden', 'inert', 'aria-hidden', 'aria-expanded', 'aria-label', 'aria-disabled', 'aria-busy', 'disabled', 'readonly', 'contenteditable', 'role', 'href', 'data-test-id'],
+      attributeFilter: ['class', 'style', 'hidden', 'inert', 'aria-hidden', 'aria-expanded', 'aria-label', 'aria-disabled', 'aria-readonly', 'aria-busy', 'disabled', 'readonly', 'contenteditable', 'role', 'href', 'data-test-id'],
     });
     document.addEventListener('DOMContentLoaded', reportReady, { once: true });
+    document.addEventListener('visibilitychange', reportReady);
+    window.addEventListener('load', reportReady, { once: true });
     window.addEventListener('popstate', reportReady);
     window.addEventListener('focus', reportReady);
     connect();

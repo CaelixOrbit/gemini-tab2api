@@ -1,14 +1,15 @@
-import { GeminiError, enabled, expanded, isGenerating, normalize, only, uiError, visible, waitFor } from './gemini-dom';
+import { GeminiError, enabled, isGenerating, normalize, only, uiError, visible, waitFor } from './gemini-dom';
 
-const MODE_BUTTON = 'button[data-test-id="bard-mode-menu-button"]';
-const MODE_PICKER = /(?:模式|模型)(?:选择器|菜单)|选择(?:模式|模型)|\b(?:mode|model) (?:selector|picker|menu)\b/i;
-const CURRENT_MODE = /(?:当前(?:模式|模型)(?:为|是)?|\bcurrent (?:mode|model)(?: is)?)\s*[:：]?\s*(?:[“"‘']([^”"’']+)[”"’']|([^,，。.!?]+))/i;
-const MODE_LABEL = /^(?:(?:Gemini )?4 )?(Hydrogen|Neon|Carbon|Auto|自动)(?: (.+))?$/i;
+const MODE_HOST = '[data-test-id="bard-mode-menu-button"]';
+const MODE_BUTTON = `button${MODE_HOST}, gem-button${MODE_HOST} button`;
+const MODE_PICKER = /(?:模式|模型)\s*(?:选择器|菜单)|选择\s*(?:模式|模型)|\b(?:mode|model) (?:selector|picker|menu)\b/i;
+const CURRENT_MODE = /(?:当前(?:\s*(?:模式|模型)(?:为|是)?)?|\bcurrent(?: (?:mode|model)(?: is)?)?)\s*[:：]?\s*(?:[“"‘']([^”"’']+)[”"’']|([^,，。.!?]+))/i;
+const MODE_LABEL = /^(?:Gemini )?(?:4 )?(Hydrogen|Neon|Carbon|Auto|自动)(?: (.+))?$/i;
 const EFFORT_MENU = /^(?:思考(?:等级|级别)|(?:thinking|reasoning) (?:levels?|effort))(?=$|[\s:：–—-])/i;
 const MODELS = {
-  'gemini-4-hydrogen': { id: 'bard-mode-option-56fdd199312815e2', name: 'hydrogen', label: /(?:^Hydrogen\b|\b4 Hydrogen\b)/i, effort: true },
-  'gemini-4-neon': { id: 'bard-mode-option-e6fa609c3fa255c0', name: 'neon', label: /(?:^Neon\b|\b4 Neon\b)/i, effort: true },
-  'gemini-auto': { id: '', name: 'auto', label: /^(?:Auto|自动)/i, effort: false },
+  'gemini-4-hydrogen': { id: 'bard-mode-option-56fdd199312815e2', name: 'hydrogen', label: /(?:^(?:Gemini )?Hydrogen\b|\b4 Hydrogen\b)/i, effort: true },
+  'gemini-4-neon': { id: 'bard-mode-option-e6fa609c3fa255c0', name: 'neon', label: /(?:^(?:Gemini )?Neon\b|\b4 Neon\b)/i, effort: true },
+  'gemini-auto': { id: '', name: 'auto', label: /^(?:Gemini )?(?:Auto|自动)/i, effort: false },
 } as const;
 const EFFORTS = {
   low: /^(?:low|低)(?=$|[\s:：、–—-])/i,
@@ -29,21 +30,46 @@ function labels(element: HTMLElement): string[] {
 }
 
 function modeButton(): HTMLButtonElement | undefined {
-  return visible<HTMLButtonElement>(MODE_BUTTON)[0] ?? only(visible<HTMLButtonElement>('button[aria-expanded][aria-label]')
+  return visible<HTMLButtonElement>(MODE_BUTTON)[0] ?? only(visible<HTMLButtonElement>('bard-mode-switcher button[aria-label], button[aria-expanded][aria-label]')
     .filter((button) => labels(button).some((label) => MODE_PICKER.test(label))));
 }
 
 function capsule(button: HTMLElement): { model: string; suffix: string } | undefined {
-  const current = CURRENT_MODE.exec(normalize(button.getAttribute('aria-label') ?? ''));
-  for (const label of [current?.[1] ?? current?.[2], ...labels(button)]) {
+  const current = CURRENT_MODE.exec(normalize(pickerAttribute(button, 'aria-label') ?? ''));
+  const scope = button.closest(MODE_HOST) ?? button;
+  const secondary = normalize(scope.querySelector('.picker-secondary-text')?.textContent ?? '');
+  for (const label of [current?.[1] ?? current?.[2], secondary, ...labels(button)]) {
     const match = label && MODE_LABEL.exec(normalize(label));
-    if (match && match[1]) return { model: match[1].toLowerCase(), suffix: match[2] ?? '' };
+    if (match && match[1]) {
+      const suffix = EFFORT_IDS.some(id => EFFORTS[id].test(secondary)) ? secondary : match[2] ?? '';
+      return { model: match[1].toLowerCase(), suffix };
+    }
   }
 }
 
-const closed = (element?: HTMLElement) => element?.getAttribute('aria-expanded') === 'false';
+// The interactive button and its ARIA state can live on different elements.
+// Stop at the picker boundary so an enclosing panel never acts as its menu.
+function pickerAttribute(button: HTMLElement, name: string): string | null {
+  const host = button.closest('bard-mode-switcher') ?? button.closest(MODE_HOST);
+  const source = button.closest('[' + name + ']');
+  return source && (source === button || host?.contains(source)) ? source.getAttribute(name) : null;
+}
+
+function menuOpen(button?: HTMLElement): boolean | undefined {
+  if (!button) return;
+  const state = pickerAttribute(button, 'aria-expanded');
+  if (state === 'true' || state === 'false') return state === 'true';
+  // A thinking-level submenu alone does not identify an open model picker.
+  if (button.getAttribute('role') === 'menuitem') return;
+  return radios(button).some(item =>
+    item.getAttribute('data-test-id')?.startsWith('bard-mode-option-') ||
+    labels(item).some(label => /^(?:Gemini )?(?:4 )?(?:Hydrogen|Neon|Carbon)\b/i.test(label)));
+}
+
+const expanded = (button?: HTMLElement) => menuOpen(button) === true;
+const closed = (button?: HTMLElement) => menuOpen(button) === false;
 const checked = (element?: HTMLElement) => element?.getAttribute('aria-checked') === 'true';
-const menuScope = (button: HTMLElement) => document.getElementById(button.getAttribute('aria-controls') ?? '') ?? document;
+const menuScope = (button: HTMLElement) => document.getElementById(pickerAttribute(button, 'aria-controls') ?? '') ?? document;
 const radios = (button: HTMLElement) => visible('[role="menuitemradio"]', menuScope(button));
 
 function modelOption(button: HTMLElement, model: Model): HTMLElement | undefined {
@@ -109,7 +135,7 @@ async function choose(
   }
 }
 
-export async function selectModel(modelId: string, effortId: string, signal: AbortSignal): Promise<void> {
+export async function selectModel(modelId: string, effortId: string, signal: AbortSignal, onEffort: () => void): Promise<void> {
   const modelKey = MODEL_IDS.find((id) => id === modelId);
   const modelError = new GeminiError('unsupported_model', 'The requested Gemini model is unavailable.', 400);
   const effortError = new GeminiError('unsupported_reasoning_effort', 'The requested Gemini thinking level is unavailable.', 400);
@@ -133,6 +159,7 @@ export async function selectModel(modelId: string, effortId: string, signal: Abo
     await choose(revealMain, readModel, () => closed(modeButton()), signal, modelError);
     if (!model.effort || !effort) return;
 
+    onEffort();
     await choose(async () => {
       await revealMain();
       await expand(effortButton, signal);
@@ -151,21 +178,18 @@ export async function selectModel(modelId: string, effortId: string, signal: Abo
   }, signal);
 }
 
-export function canProbeModels(): boolean {
+export function modelPickerReady(): boolean {
   const button = modeButton();
   return !!button && enabled(button) && closed(button) && !isGenerating();
 }
 
-export async function availableModels(signal: AbortSignal): Promise<string[]> {
-  return withModeMenu(async () => {
-    const button = await expand(modeButton, signal);
-    const menu = await waitFor(() => {
-      const current = modeButton() ?? button;
-      if (radios(current).length) return current;
-    }, MENU_TIMEOUT, signal, uiError('The Gemini model list is unavailable.'));
-    return MODEL_IDS.filter((id) => {
-      const option = modelOption(menu, MODELS[id]);
-      return option && enabled(option) && !labels(option).some((label) => /\bupgrade\b|升级/i.test(label));
-    });
-  }, signal);
+// Read only a model menu opened by a user or by the current chat.
+export function visibleModels(): string[] | undefined {
+  const menu = modeButton();
+  if (!menu || !expanded(menu) || !radios(menu).length) return;
+  const models = MODEL_IDS.filter((id) => {
+    const option = modelOption(menu, MODELS[id]);
+    return option && enabled(option) && !labels(option).some((label) => /\bupgrade\b|升级/i.test(label));
+  });
+  if (models.length) return models;
 }

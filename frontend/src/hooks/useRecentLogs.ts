@@ -2,6 +2,16 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { desktop } from "../services/desktop";
 import type { LogEntry } from "../types";
 
+// A dispatch can advance without appending a new row. Even when scrolling is
+// paused, refresh its details without inserting, removing or reordering rows.
+function updateProgress(current: LogEntry[], next: LogEntry[]) {
+  const live = new Map(next.filter(entry => entry.event === "gateway.chat_dispatched" && entry.details?.last_stage)
+    .map(entry => [entry.details.request_id, entry] as const));
+  if (!live.size) return current;
+  return current.map(entry => entry.event === "gateway.chat_dispatched"
+    ? live.get(entry.details?.request_id) ?? entry : entry);
+}
+
 export function useRecentLogs() {
   const [latest, setLatest] = useState<LogEntry[]>([]);
   const [snapshot, setSnapshot] = useState<LogEntry[] | null>(null);
@@ -17,8 +27,8 @@ export function useRecentLogs() {
       const logs = await desktop.recentLogs();
       const next = logs.slice().reverse();
       setLatest(current => !manual && next.length === current.length && next[0]?.time === current[0]?.time
-        ? current : next);
-      if (manual) setSnapshot(current => current && next);
+        ? updateProgress(current, next) : next);
+      setSnapshot(current => current && (manual ? next : updateProgress(current, next)));
       setFailure("");
     } catch {
       setFailure("无法读取日志，请刷新重试。");
@@ -46,7 +56,7 @@ export function useRecentLogs() {
   return {
     entries: snapshot ?? latest, loading, failure,
     paused: snapshot !== null,
-    hasUpdates: snapshot !== null && snapshot !== latest,
+    hasUpdates: snapshot !== null && snapshot[0]?.time !== latest[0]?.time,
     pause,
     follow: () => setSnapshot(null),
     refresh: () => refresh(true),

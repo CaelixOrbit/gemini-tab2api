@@ -3,6 +3,7 @@ package browser
 import (
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -40,9 +41,10 @@ type message struct {
 }
 
 type browserWindows struct {
-	mu     sync.Mutex
-	helper *windowHelper
-	closed bool
+	mu         sync.Mutex
+	helper     *windowHelper
+	closed     bool
+	mainClosed atomic.Bool
 }
 
 // All window state and taskbar operations belong to the hook thread.
@@ -53,10 +55,11 @@ type windowHelper struct {
 	result  chan bool
 	done    chan struct{}
 
-	main    windows.HWND
-	hidden  bool
-	taskbar *taskbarList
-	pending map[windows.HWND]bool
+	main       windows.HWND
+	mainClosed *atomic.Bool
+	hidden     bool
+	taskbar    *taskbarList
+	pending    map[windows.HWND]bool
 }
 
 type windowAction int
@@ -77,6 +80,9 @@ func windowEvent(_ uintptr, event uint32, hwnd windows.HWND, object, child int32
 		h := value.(*windowHelper)
 		if event == eventObjectDestroy {
 			if hwnd == h.main {
+				// Keep any surviving worker frames off-screen until explicitly shown.
+				h.hidden = true
+				h.mainClosed.Store(true)
 				h.main = 0
 			}
 			delete(h.pending, hwnd)
@@ -181,6 +187,7 @@ func (h *windowHelper) setVisible(visible bool) bool {
 	h.hidden = !visible
 	if visible {
 		showMainCenter(h.main)
+		h.mainClosed.Store(false)
 	} else {
 		h.scan()
 	}
@@ -219,12 +226,13 @@ func (b *ManagedBrowser) offscreenHelperLocked() *windowHelper {
 			return nil
 		}
 		h := &windowHelper{
-			pid:     uint32(b.PID),
-			wake:    wake,
-			request: make(chan windowAction, 1),
-			result:  make(chan bool),
-			done:    make(chan struct{}),
-			pending: make(map[windows.HWND]bool),
+			pid:        uint32(b.PID),
+			mainClosed: &b.offscreen.mainClosed,
+			wake:       wake,
+			request:    make(chan windowAction, 1),
+			result:     make(chan bool),
+			done:       make(chan struct{}),
+			pending:    make(map[windows.HWND]bool),
 		}
 		ready := make(chan bool)
 		go h.loop(ready)
@@ -236,6 +244,10 @@ func (b *ManagedBrowser) offscreenHelperLocked() *windowHelper {
 		b.offscreen.helper = h
 	}
 	return b.offscreen.helper
+}
+
+func (b *ManagedBrowser) MainClosed() bool {
+	return b.offscreen.mainClosed.Load()
 }
 
 func (b *ManagedBrowser) StartOffscreen() {

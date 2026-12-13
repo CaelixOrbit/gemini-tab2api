@@ -30,14 +30,14 @@ type Status struct {
 
 // Session shares the running gateway with the desktop controls.
 type Session struct {
-	mu               sync.Mutex
-	status           Status
-	server           *gateway.Server
-	browser          *browser.ManagedBrowser
-	apiKey           string
-	visibilityChosen bool
-	installRequest   chan struct{}
-	journal          *logs.Store
+	mu             sync.Mutex
+	status         Status
+	server         *gateway.Server
+	browser        *browser.ManagedBrowser
+	apiKey         string
+	hideWhenReady  bool
+	installRequest chan struct{}
+	journal        *logs.Store
 }
 
 func NewSession(mode, version string, browserWindowControls, closeToTray bool) *Session {
@@ -108,33 +108,53 @@ func (s *Session) EnsureChromium(ctx context.Context, dataDir string) (string, e
 	}
 }
 
-func (s *Session) GatewayStarted(server *gateway.Server, address, apiKey, extensionPath string) {
+func (s *Session) GatewayStarted(server *gateway.Server, address, apiKey, extensionPath string, hideWhenReady bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.server = server
 	s.status.Address = address
 	s.apiKey = apiKey
 	s.status.ExtensionPath = extensionPath
+	s.hideWhenReady = hideWhenReady
 }
 
 func (s *Session) BrowserStarted(managed *browser.ManagedBrowser) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.browser = managed
+	s.status.State = "starting"
+	s.status.Error = ""
 	s.status.BrowserVisible = s.status.BrowserWindowControls
 	s.status.BrowserAvailable = true
 }
 
-func (s *Session) BrowserReady(hidden bool) {
+func (s *Session) BrowserRestarting(failure string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.browser = nil
+	s.status.BrowserAvailable = false
+	s.status.BrowserVisible = false
+	s.status.State = "browser_restarting"
+	s.status.Error = failure
+	if failure != "" {
+		s.status.State = "browser_start_failed"
+	}
+}
+
+func (s *Session) BrowserReady() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.browser == nil {
-		return
+		return false
 	}
 	s.browser.StartOffscreen()
-	if hidden && !s.visibilityChosen && s.browser.HideMain() {
+	if s.hideWhenReady && s.status.BrowserVisible {
+		if !s.browser.HideMain() {
+			return false
+		}
 		s.status.BrowserVisible = false
 	}
+	return true
 }
 
 func (s *Session) Finish(err error) {
@@ -200,13 +220,16 @@ func (s *Service) Status() Status {
 
 	select {
 	case <-session.browser.Done():
-		status.State = "browser_stopped"
+		status.State = "browser_restarting"
 		status.BrowserAvailable = false
 		status.BrowserVisible = false
 		return status
 	default:
 	}
 
+	if session.browser.MainClosed() {
+		status.BrowserVisible = false
+	}
 	connected, resumable, access := session.server.ExtensionStatus()
 	switch {
 	case !connected:
@@ -255,7 +278,7 @@ func (s *Service) SetBrowserVisible(visible bool) error {
 	if !changed {
 		return errors.New("受管浏览器窗口当前不可用")
 	}
-	session.visibilityChosen = true
+	session.hideWhenReady = !visible
 	session.status.BrowserVisible = visible
 	return nil
 }

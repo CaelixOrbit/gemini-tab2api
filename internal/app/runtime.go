@@ -39,7 +39,7 @@ func run(ctx context.Context, dev bool, session *desktop.Session, assets fs.FS) 
 		if err != nil {
 			stage := map[string]string{
 				"configuration": "读取配置", "chromium": "准备 Chromium", "database": "打开数据库", "pairing": "准备扩展配对",
-				"gateway": "启动本地网关", "extension": "解包扩展", "launch": "启动 Chromium", "close": "关闭 Chromium",
+				"gateway": "启动本地网关", "extension": "解包扩展", "close": "关闭 Chromium",
 			}
 			journal.Record(logs.Error, "app.runtime_failed", stage[phase]+"失败", logs.Details{"phase": phase})
 		}
@@ -126,56 +126,8 @@ func run(ctx context.Context, dev bool, session *desktop.Session, assets fs.FS) 
 	if err := storage.SyncExtension(e.ExtensionDir, assets, bootstrap); err != nil {
 		return fmt.Errorf("unpack extension: %w", err)
 	}
-	session.GatewayStarted(server, "http://"+addr.String()+"/v1", cfg.APIKey, e.ExtensionDir)
+	session.GatewayStarted(server, "http://"+addr.String()+"/v1", cfg.APIKey, e.ExtensionDir, cfg.BrowserMode == "hidden")
 
-	phase = "launch"
-	managed, err := browser.LaunchBrowser(ctx, executable, e.ProfileDir, e.ExtensionDir, browser.GeminiAppURL)
-	if errors.Is(err, context.Canceled) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	session.BrowserStarted(managed)
-	journal.Record(logs.Info, "gateway.managed_browser_started", "Chromium 已启动，正在连接扩展", logs.Details{"browser": "chromium"})
-	if browserWindowControls {
-		go waitForLogin(ctx, managed, server, session, cfg.BrowserMode == "hidden")
-	}
-
-	reason := "shutdown"
-	select {
-	case <-ctx.Done():
-	case <-managed.Done():
-		reason = "browser_exit"
-		server.NotifyBrowserStopped()
-	}
 	phase = "close"
-	closeErr := managed.Close()
-	level, message := logs.Info, "Chromium 已关闭"
-	if reason == "browser_exit" {
-		level, message = logs.Warn, "Chromium 已退出，重启应用后可继续使用对话服务"
-	}
-	journal.Record(level, "gateway.managed_browser_ended", message, logs.Details{"browser": "chromium", "reason": reason})
-
-	<-ctx.Done()
-	return closeErr
-}
-
-func waitForLogin(ctx context.Context, managed *browser.ManagedBrowser, server *gateway.Server, session *desktop.Session, hidden bool) {
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-managed.Done():
-			return
-		case <-ticker.C:
-			_, resumable, access := server.ExtensionStatus()
-			if access == "ready" && resumable {
-				session.BrowserReady(hidden)
-				return
-			}
-		}
-	}
+	return superviseBrowser(ctx, executable, e, server, session, journal)
 }

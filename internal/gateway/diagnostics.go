@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"time"
@@ -21,11 +22,13 @@ type chatDiagnostic struct {
 	queueTime    time.Duration
 	prepareTime  time.Duration
 	reply        *chatReply
+	progress     *chatProgress
 	ended        bool
 }
 
 func (d *chatDiagnostic) end(outcome, reason string, fault *apiError) {
 	d.ended = true
+	d.progress.stop()
 	code, source, status := "-", "-", 0
 	if fault != nil {
 		status = fault.status
@@ -64,6 +67,13 @@ func (d *chatDiagnostic) end(outcome, reason string, fault *apiError) {
 	case checkpoint == "failed":
 		level, message = logs.Warn, "对话已完成，但未能保存续聊记录"
 	}
+	var progress logs.Details
+	if d.progress != nil {
+		progress = d.progress.snapshot()
+		if stage, ok := progress["last_stage"].(string); ok && outcome != "success" {
+			message += "，最后阶段为" + stageNames[stage]
+		}
+	}
 	if slices.Contains(defaultModels, d.model) {
 		message = d.model + " · " + message
 	}
@@ -72,11 +82,13 @@ func (d *chatDiagnostic) end(outcome, reason string, fault *apiError) {
 	} else {
 		message += fmt.Sprintf("，耗时 %d 毫秒", elapsed)
 	}
-	d.logger.Record(level, "gateway.chat_end", message, logs.Details{
+	details := logs.Details{
 		"request_id": d.requestID, "connection_id": d.connectionID, "outcome": outcome, "phase": d.phase, "route": d.route, "model": d.model,
 		"stream": d.stream, "sse_started": sseStarted, "status": status, "error_code": code, "source": source, "reason": reason, "checkpoint": checkpoint,
 		"queue_ms": d.queueTime.Milliseconds(), "prepare_ms": d.prepareTime.Milliseconds(), "elapsed_ms": elapsed, "reply_bytes": replyBytes,
-	})
+	}
+	maps.Copy(details, progress)
+	d.logger.Record(level, "gateway.chat_end", message, details)
 }
 
 func chatFailure(code, reason string) string {

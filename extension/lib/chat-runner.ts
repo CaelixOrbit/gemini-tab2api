@@ -1,14 +1,16 @@
+import { delay } from './tab-clock';
 import type { Browser } from 'wxt/browser';
 import * as dom from './gemini-dom';
 import { submit } from './gemini-submit';
 import { createRun, markSubmitted, observeReplies, type Run } from './reply-capture';
 import {
-  GEMINI_APP, GEMINI_CONVERSATION, isGeminiApp, quotaStreamError, type FromTab, type RunChat, type Terminal,
+  GEMINI_APP, GEMINI_CONVERSATION, isGeminiApp, quotaStreamError, type ChatStage, type FromTab, type RunChat, type Terminal,
 } from './protocol';
 
 type Port = Browser.runtime.Port;
 
 const REPLY_TIMEOUT = 300_000;
+const SUBMIT_TIMEOUT = 12_000;
 const IDLE_STABILITY = 120;
 const UNCONFIRMED_FAILURE_GRACE = 1_000;
 
@@ -32,6 +34,13 @@ async function waitForReply(run: Run, deadline: number, conversationUrl?: string
     if (run.failure && (run.capture || (!generating && now - run.failure.at >= UNCONFIRMED_FAILURE_GRACE))) {
       throw run.failure.error;
     }
+    // A click is not evidence that the page accepted a submission. Never
+    // repeat the click: a delayed network response could otherwise post twice.
+    if (run.submittedAt !== undefined && now - run.submittedAt >= SUBMIT_TIMEOUT &&
+        !run.stats.sawStop && !run.capture && !run.stats.accepted) {
+      dom.requireQuotaAvailable();
+      throw dom.uiError('Gemini did not confirm submission. The message was not sent again.');
+    }
     if (generating) {
       idleSince = undefined;
     } else if (dom.isLoggedIn()) {
@@ -42,7 +51,7 @@ async function waitForReply(run: Run, deadline: number, conversationUrl?: string
     const completionAt = run.stats.sawStop ? idleSince : run.loadedAt;
     if (idleSince !== undefined && run.snapshotAt !== undefined && completionAt !== undefined &&
         now - Math.max(idleSince, run.snapshotAt, completionAt) >= IDLE_STABILITY) return;
-    await dom.delay(100);
+    await delay(100, signal);
   }
   signal.throwIfAborted();
   if (run.snapshotAt === undefined) {
@@ -54,9 +63,15 @@ async function waitForReply(run: Run, deadline: number, conversationUrl?: string
 export function createChatRunner(
   send: (message: FromTab, target: Port) => void,
   reportReady: () => void,
-  interruptProbe: () => Promise<void> | undefined,
 ) {
   let active: Run | undefined;
+
+  function progress(run: Run, stage: ChatStage) {
+    send({ type: 'tab:event', event: {
+      type: 'ext:chat_progress', requestId: run.requestId, stage,
+      visibility: document.visibilityState, focused: document.hasFocus(),
+    } }, run.port);
+  }
 
   function delta(run: Run, text: string) {
     if (text) {
@@ -81,17 +96,16 @@ export function createChatRunner(
     let terminal: Terminal;
     try {
       signal.throwIfAborted();
+      progress(run, 'page_ready');
       dom.requireQuotaAvailable();
-      const interrupted = interruptProbe();
-      if (interrupted) await interrupted;
-      signal.throwIfAborted();
       requireAppPage(request.conversationUrl);
-      await submit(request.prompt, request.model, request.reasoningEffort, signal, () => {
+      await submit(requestId, request.prompt, request.model, request.reasoningEffort, signal, () => {
         requireAppPage(request.conversationUrl);
         const submittedAt = performance.now();
         markSubmitted(run, submittedAt);
         if (attachments.length) deadline = submittedAt + REPLY_TIMEOUT;
-      }, attachments);
+      }, attachments, (stage) => progress(run, stage));
+      progress(run, 'wait_response');
       const resumeUrl = request.conversationUrl === GEMINI_APP ? undefined : request.conversationUrl;
       await waitForReply(run, deadline, resumeUrl);
       signal.throwIfAborted();
@@ -129,7 +143,7 @@ export function createChatRunner(
     reportReady();
   }
 
-  observeReplies(() => active, delta);
+  observeReplies(() => active, delta, (run) => progress(run, 'receiving'));
 
   function start(message: RunChat, connection: Port) {
     if (active) {

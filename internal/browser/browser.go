@@ -40,6 +40,7 @@ func LaunchBrowser(ctx context.Context, browser, profileDir, extensionDir, start
 		"--user-data-dir=" + profileDir,
 		"--no-first-run",
 		"--no-default-browser-check",
+		"--disable-background-mode",
 		"--disable-backgrounding-occluded-windows",
 		"--disable-renderer-backgrounding",
 		"--disable-background-timer-throttling",
@@ -47,8 +48,12 @@ func LaunchBrowser(ctx context.Context, browser, profileDir, extensionDir, start
 		"--hide-crash-restore-bubble",
 		"--disable-extensions-except=" + extensionDir,
 		"--load-extension=" + extensionDir,
-		startURL,
 	}
+	if runtime.GOOS == "windows" {
+		// Off-screen worker windows still need to render Gemini.
+		args = append(args, "--disable-features=CalculateNativeWinOcclusion")
+	}
+	args = append(args, startURL)
 	b := &ManagedBrowser{
 		Path:       browser,
 		ProfileDir: profileDir,

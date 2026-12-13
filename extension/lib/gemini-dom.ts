@@ -1,3 +1,4 @@
+import { delay } from './tab-clock';
 import { QUOTA_MESSAGE, type QuotaStatus } from './protocol';
 
 const QUILL = 'rich-textarea .ql-editor[contenteditable="true"]';
@@ -18,7 +19,6 @@ export class GeminiError extends Error {
 
 export const loginError = () => new GeminiError('gemini_login_required', 'Sign in to Gemini first.', 401);
 export const uiError = (message: string) => new GeminiError('gemini_ui_unavailable', message, 503);
-export const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export function visible<T extends HTMLElement>(selector: string, scope: ParentNode = document): T[] {
   return Array.from(scope.querySelectorAll<T>(selector)).filter((element) =>
@@ -57,6 +57,13 @@ export function editorIn(scope: ParentNode = document): HTMLElement | undefined 
     }
   }
   return quill;
+}
+
+export function readyEditor(): HTMLElement | undefined {
+  const editor = editorIn();
+  if (!editor || !enabled(editor) || editor.closest('[readonly], [aria-readonly="true"], [aria-busy="true"]') ||
+      stopButtons().length) return;
+  return editor;
 }
 
 export function composer(editor: HTMLElement): ParentNode {
@@ -101,7 +108,7 @@ export async function waitFor<T>(read: () => T | undefined | false, timeout: num
     if (hasLoginPrompt()) throw loginError();
     const value = read();
     if (value) return value;
-    await delay(150);
+    await delay(150, signal);
   } while (performance.now() < deadline);
   signal.throwIfAborted();
   throw error;

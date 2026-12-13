@@ -74,7 +74,9 @@ function transportError({ reason, httpStatus }: Extract<NetMessage, { phase: 'en
   return new dom.GeminiError('gemini_rpc_error', 'The Gemini reply transport was interrupted.', 502);
 }
 
-export function observeReplies(current: () => Run | undefined, delta: (run: Run, text: string) => void) {
+export function observeReplies(
+  current: () => Run | undefined, delta: (run: Run, text: string) => void, firstReply: (run: Run) => void,
+) {
   window.addEventListener('message', (event: MessageEvent<NetMessage | null>) => {
     if (event.source !== window || event.origin !== location.origin) return;
     const data = event.data;
@@ -113,6 +115,7 @@ export function observeReplies(current: () => Run | undefined, delta: (run: Run,
       run.stats.snapshots++;
       if (isReplyText(data.text)) {
         run.stats.texts++;
+        if (!run.capture) firstReply(run);
         run.capture = capture;
         run.failure = undefined;
         const previous = run.reply.text;

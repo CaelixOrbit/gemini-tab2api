@@ -113,6 +113,13 @@ func (s *Server) runChat(ctx context.Context, w http.ResponseWriter, req *chatRe
 	}
 	diagnostic.phase = "dispatch"
 	dispatchStart := time.Now()
+	// The extension may report progress before the WebSocket write returns.
+	progress := &chatProgress{dispatched: dispatchStart}
+	s.mu.Lock()
+	run.progress = progress
+	s.mu.Unlock()
+	diagnostic.progress = progress
+	defer progress.stop()
 	writeCtx, cancel := context.WithTimeout(ext.ctx, wsWriteTimeout)
 	err := ext.conn.Write(writeCtx, websocket.MessageText, payload)
 	cancel()
@@ -125,6 +132,9 @@ func (s *Server) runChat(ctx context.Context, w http.ResponseWriter, req *chatRe
 		"request_id": run.id, "connection_id": ext.id, "route": diagnostic.route, "history_messages": history.messageCount,
 		"prompt_chars": prepared.logicalChars, "attachments": len(prepared.attachments), "dispatch_ms": time.Since(dispatchStart).Milliseconds(),
 	})
+
+	untrack := s.opts.Logger.TrackDispatch(run.id, progress.snapshot)
+	defer untrack()
 
 	reply := &chatReply{
 		w: w, stream: req.Stream, includeUsage: req.StreamOptions.IncludeUsage,

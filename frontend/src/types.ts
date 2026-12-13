@@ -1,5 +1,5 @@
 export type ConnectionState =
-  | "starting" | "extension_disconnected" | "browser_stopped" | "extension_update_required"
+  | "starting" | "extension_disconnected" | "browser_restarting" | "browser_start_failed" | "extension_update_required"
   | "waiting_for_gemini" | "login_required" | "restricted" | "ready" | "stopped" | "error";
 export type Tone = "ready" | "loading" | "warning" | "error" | "muted";
 export type Stage = { text: string; tone: Tone };

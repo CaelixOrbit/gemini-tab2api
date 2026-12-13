@@ -79,7 +79,7 @@ export class TabPool {
     tab.url = ready.url;
     const navigation = this.navigations.get(tab.id);
     if (!navigation || (tab.port === navigation.previousPort && ready.url !== navigation.url)) return;
-    if (ready.loggedIn || ready.loginRequired || ready.quota?.reached) navigation.resolve();
+    if (ready.pageReady || ready.loginRequired || ready.quota?.reached) navigation.resolve();
   }
 
   release(tab: PoolTab, requestId: string): void {
@@ -89,7 +89,7 @@ export class TabPool {
   }
 
   reserveIdle(url: string, requestId: string): PoolTab | undefined {
-    const idle = this.all.filter((tab) => this.isIdle(tab) && tab.ready?.loggedIn);
+    const idle = this.all.filter((tab) => this.isIdle(tab) && tab.ready?.pageReady);
     const tab = idle.find((tab) => tab.url === url) ?? idle[0];
     if (tab) tab.lease = requestId;
     return tab;

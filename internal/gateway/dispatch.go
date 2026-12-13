@@ -70,6 +70,11 @@ func (s *Server) dispatch(ext *extension, msg extensionMessage) *chatRun {
 			ext.pendingNonce = 0
 			ext.lastPong = time.Now()
 		}
+	case "ext:chat_progress":
+		run := ext.runs[msg.RequestID]
+		if run != nil && run.progress != nil && !run.finished() {
+			run.progress.update(msg)
+		}
 	case "ext:chat_ready", "ext:stream_delta", "ext:stream_done", "ext:stream_error", "ext:request_cancelled":
 		run := ext.runs[msg.RequestID]
 		if run == nil || run.finished() {
@@ -91,6 +96,7 @@ func (s *Server) dispatch(ext *extension, msg extensionMessage) *chatRun {
 			}
 			return nil
 		}
+		run.progress.stop()
 		s.updateQuotaLocked(msg.Quota, false)
 		run.result = msg
 		close(run.done)

@@ -15,6 +15,7 @@ type chatRun struct {
 	done     chan struct{}
 	discard  chan struct{}
 	result   extensionMessage
+	progress *chatProgress
 }
 
 func (e *extension) beginLocked(requestID string) *chatRun {

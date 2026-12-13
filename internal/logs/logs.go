@@ -4,6 +4,7 @@ package logs
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,6 +37,7 @@ type Store struct {
 	Dir    string
 	mu     sync.Mutex
 	recent []Entry
+	active map[string]func() Details
 	file   *os.File
 	size   int64
 }
@@ -116,7 +118,40 @@ func (s *Store) loadRecent() {
 func (s *Store) Recent() []Entry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]Entry{}, s.recent...)
+	entries := append([]Entry{}, s.recent...)
+	if len(s.active) != 0 {
+		for i, entry := range entries {
+			if entry.Event != "gateway.chat_dispatched" {
+				continue
+			}
+			id, _ := entry.Details["request_id"].(string)
+			if snapshot := s.active[id]; snapshot != nil {
+				// Keep the original record immutable for concurrent readers and JSONL.
+				entries[i].Details = maps.Clone(entry.Details)
+				maps.Copy(entries[i].Details, snapshot())
+			}
+		}
+	}
+	return entries
+}
+
+// TrackDispatch overlays in-flight diagnostics only on Recent results.
+// The snapshot must not call back into the store.
+func (s *Store) TrackDispatch(requestID string, snapshot func() Details) func() {
+	if s == nil {
+		return func() {}
+	}
+	s.mu.Lock()
+	if s.active == nil {
+		s.active = make(map[string]func() Details)
+	}
+	s.active[requestID] = snapshot
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		delete(s.active, requestID)
+		s.mu.Unlock()
+	}
 }
 
 // Record accepts controlled diagnostic fields only. HTTP errors and request data

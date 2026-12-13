@@ -32,18 +32,23 @@ function OverviewNotice({ status, actions }: { status: DesktopStatus; actions: A
     switch (status.state) {
       case "extension_disconnected":
         title = "等待扩展连接";
-        detail = "Chromium 启动时会自动加载扩展。若长时间未连接，请退出程序后重新打开。";
+        detail = "Chromium 启动时会自动加载扩展。若长时间未连接，请查看日志。";
         tone = "muted";
         break;
       case "extension_update_required":
         title = "扩展需要重新加载";
-        detail = "退出程序后重新打开，Chromium 会自动加载新版扩展。";
+        detail = "关闭受管浏览器的所有窗口，Chromium 会自动重启并加载新版扩展。";
         tone = "warning";
         break;
-      case "browser_stopped":
-        title = "受管浏览器已关闭";
+      case "browser_restarting":
+        title = "正在重启 Chromium";
         detail = restartBrowserHint;
-        tone = "warning";
+        tone = "muted";
+        break;
+      case "browser_start_failed":
+        title = "Chromium 启动失败";
+        detail = status.error;
+        tone = "error";
         break;
       case "login_required":
         title = "登录 Gemini";

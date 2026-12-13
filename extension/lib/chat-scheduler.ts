@@ -13,6 +13,7 @@ type Chat = {
   tab?: PoolTab;
   port?: Browser.runtime.Port;
   running?: boolean;
+  cancelling?: boolean;
   timer?: ReturnType<typeof setTimeout>;
 };
 
@@ -96,7 +97,7 @@ export function createChatScheduler() {
       ...(quota ? { quota } : {}),
       tabs: pool.all.map((tab) => ({
         id: tab.id,
-        state: tab.lease ? 'leased' as const : tab.ready?.loggedIn ? 'idle' as const : 'opening' as const,
+        state: tab.lease ? 'leased' as const : tab.ready?.pageReady ? 'idle' as const : 'opening' as const,
         ...(tab.url && GEMINI_CONVERSATION.test(tab.url) ? { conversationUrl: tab.url } : {}),
       })),
     };
@@ -232,6 +233,7 @@ export function createChatScheduler() {
   function abort(requestId: string): void {
     const chat = chats.get(requestId);
     if (!chat) return;
+    chat.cancelling = true;
     if (chat.running && chat.port && toTab(chat.port, { type: 'abort_chat', requestId })) {
       setTimeout(() => {
         if (!discard(chat)) return;
@@ -261,6 +263,18 @@ export function createChatScheduler() {
       void publishStatus();
     });
     port.onMessage.addListener((message: FromTab) => {
+      if (message.type === 'tab:wait') {
+        const { id, ms, requestId } = message;
+        if (requestId) {
+          const chat = chats.get(requestId);
+          const active = !!chat?.running && !chat.cancelling && chat.port === port &&
+            tab.port === port && tab.lease === requestId;
+          toTab(port, { type: 'wake', id, active });
+        } else {
+          setTimeout(() => toTab(port, { type: 'wake', id, active: true }), ms);
+        }
+        return;
+      }
       if (tab.port !== port) return;
       if (message.type === 'tab:ready' && message.url.startsWith(GEMINI_PREFIX)) {
         pool.update(tab, message);
@@ -270,7 +284,7 @@ export function createChatScheduler() {
         const chat = chats.get(message.event.requestId);
         if (!chat || chat.port !== port) return;
         const { event } = message;
-        if (event.type === 'ext:stream_delta') {
+        if (event.type === 'ext:stream_delta' || event.type === 'ext:chat_progress') {
           transmit(chat.connection, event);
         } else {
           rememberQuota(event.quota);

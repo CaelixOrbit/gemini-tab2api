@@ -54,6 +54,7 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 - Windows 和 macOS（x64、ARM64）以及 Linux x64 使用当前环境 `browser/` 下的独立 Chromium。缺失时等待用户点击安装，下载并解压官方快照。
 - Linux ARM64 优先使用系统 Chromium。缺失时，用户点击安装后通过 `pkexec` 请求系统授权，分别调用 Debian 的 apt-get、Ubuntu 的 snap、Fedora 的 dnf 或 Arch 的 pacman。其他发行版需手动安装，点击重试后重新探测。
 - Chromium 通过 `--user-data-dir` 使用当前环境的 `profile/`，通过 `--load-extension` 自动加载同环境的 `extension/`。Snap 版改用 `~/snap/chromium/common/GeminiTab2API/<模式>/` 下的这两个目录，配置和数据库路径保持不变。
+- 解包时根据后台脚本的 SHA-256 摘要生成 `background-<前 16 位十六进制摘要>.js` 和四段数字版本号。脚本与配对文件就绪后，再写入 `manifest.json` 的 `background.service_worker` 和 `version`，避免 Chromium 沿用旧的 MV3 后台脚本。清单的 `key` 保持不变，扩展 ID 与网关校验的来源一致。该版本号仅用于区分本地解包脚本，不保证递增。
 - 启动时先取得 OS 级单实例锁，加载配置并确认 Chromium 可用，再绑定回环端口、准备扩展与当前环境的 `bridge-bootstrap.json`，最后启动浏览器。端口被占用时报告错误。
 
 ## 2. 安全边界与本地认证协议
@@ -227,7 +228,8 @@ PRAGMA busy_timeout = 5000;
 - **心跳保活**：网关每 `20 s` 发送带递增正整数 `nonce` 的 `gw:ping`，SW 必须回复相同 `nonce` 的 `ext:pong`；超过 `60 s` 未收到匹配 `pong` 则主动断开并触发指数退避重连（`1 s` 起步，最大 `60 s`，带随机抖动）。
 - **续聊能力**：`ext:hello` 声明 `resumeConversations`，由 `gw:hello_ack` 确认。未声明能力的旧扩展不会收到准备或聊天任务；聊天请求返回 `503 extension_upgrade_required`，提示重载扩展并刷新受管 Gemini 页。
 - **按请求准备标签页**：`gw:prepare_chat` 请求已匹配的精确会话 URL，未命中时省略 URL。扩展为每个请求从标签页池中选择或新建一个独立窗口标签页（窗口内严格只有一个活动标签页），确认目标文档；找不到目标或短时导航不能确认时，准备空白 `/app` 并以该 URL 回复 `ext:chat_ready`。网关据此选择全量或后缀，并只发一次带同一确认 URL 的 `gw:chat_request`。扩展派发前核对已绑定的标签页和文档，内容脚本在点击前再核对 URL。任务发出后如果确认失效，则终止请求，不换页重发。
-- **终态唯一性**：`ext:chat_ready` 不是终态。准备失败可以直接返回 `ext:stream_error` 或 `ext:request_cancelled`；流式增量最终以 `ext:stream_done`、`ext:stream_error` 或 `ext:request_cancelled` 之一收尾。续聊成功必须报告与准备时相同的精确 URL。
+- **执行进度**：扩展可在收到 `gw:chat_request` 后发送 `ext:chat_progress`，报告当前页面阶段、`document.visibilityState` 和 `document.hasFocus()`。阶段取值为 `page_ready`、`editor`、`model`、`effort`、`attachments`、`input`、`send_button`、`click`、`wait_response` 或 `receiving`，可跳过不适用的阶段。网关只接受当前连接中已派发、未结束的对应请求，忽略未知阶段和无效状态。进度仅供诊断，不延长超时、不转发给 API 客户端，也不影响旧扩展。
+- **终态唯一性**：`ext:chat_ready` 和 `ext:chat_progress` 都不是终态。准备失败可以直接返回 `ext:stream_error` 或 `ext:request_cancelled`；流式增量最终以 `ext:stream_done`、`ext:stream_error` 或 `ext:request_cancelled` 之一收尾。续聊成功必须报告与准备时相同的精确 URL。
 - **网页额度**：扩展只观察可见的输入卡片额度条，以 `quota: { reached: boolean, resetAt?: number }` 上报，不传页面文案。`resetAt` 是可确认的本地重置时刻（Unix 毫秒）。正常回复仍按原终态成功完成并保存检查点；观察到额满时可在终态同帧携带 `quota`，网关先记录后结束本轮，不取消在途回复。切离页面、普通加载、断连或重置时刻已过均不解封；仅在受管浏览器中的可用输入区确认额度条消失并上报 `access: "ready"` 和 `quota.reached: false` 时恢复。`gw:prepare_chat` 到达时，后台在导航或刷新前向当前内容脚本实时查询一次额度；目标页已是当前页时不刷新，导航后在确认页面就绪后再等约 2 秒复查一次（上一轮结束 5 秒内的请求同样复查）；查到额满就直接返回 `429 rate_limit_exceeded`，不进入派发。
 
 | 方向 / 消息 `type` | 载荷字段定义（`?` 表示可选省略） |
@@ -240,6 +242,7 @@ PRAGMA busy_timeout = 5000;
 | **G→E `gw:prepare_chat`** | `requestId: string`, `conversationUrl?: string`（可省略或为已匹配的精确会话 URL） |
 | **E→G `ext:chat_ready`** | `requestId: string`, `conversationUrl: string`（确认的精确会话 URL 或 `https://gemini.google.com/app`） |
 | **G→E `gw:chat_request`** | `requestId: string`, `model: string`, `reasoningEffort: string`, `prompt: string`, `attachments?: { filename, mime_type, base64 }[]`, `conversationUrl: string`（同准备确认） |
+| **E→G `ext:chat_progress`** | `requestId: string`、`stage: string`（见执行进度）、`visibility: "visible" \| "hidden"`、`focused: boolean` |
 | **G→E `gw:abort_request`** | `requestId: string`（取消准备或执行） |
 | **E→G `ext:stream_delta`** | `requestId: string`, `channel: "text"`, `delta: string` |
 | **E→G `ext:stream_done`** | `requestId: string`, `source: "network"`, `conversationUrl?: string`（无有效 URL 的新会话可省略）, `quota?`（同 `ext:status`，终态仅上报额满） |
@@ -263,14 +266,13 @@ PRAGMA busy_timeout = 5000;
 托管浏览器的窗口可见性由 `internal/browser` 统一维护，**`hidden` 与 `visible` 状态之间的切换必须基于同一浏览器进程的操作系统窗口句柄（显示或移出屏幕/隐藏）完成，严禁重启浏览器进程**，以防止中断在途请求或丢失预热标签页状态。
 
 ```text
-stopped ──(启动登录/配置)──► login_visible ──(检测到 access: "ready")──► hidden
-   ▲                                                                      │ ▲
-   │                                                          (前台围观)   │ │ (收起后台)
-   └──────────────(用户关闭窗口 / 进程异常退出)───────────────────────────▼ │
-                                                                       visible
+启动浏览器 → login_visible → hidden ↔ visible
+浏览器进程退出 → browser_restarting → 重新启动浏览器
+启动失败 → browser_start_failed → 退避后重试
+退出程序 → stopped
 ```
 
-- **`stopped`（未运行）**：托管浏览器尚未启动，或用户在前台模式下主动关闭了浏览器窗口。若捕获到受管浏览器进程退出，Go 后端立即清空活跃 Tab 池、将全部在途请求收敛为 `extension_disconnected` (503)，并将状态置为 `stopped`。
+- **进程恢复**。用户关闭受管浏览器导致进程退出，或浏览器异常退出时，网关保留原监听地址并等待扩展重新连接。应用进入 `browser_restarting` 并自动重启浏览器，原连接中断的请求不会重发。若启动失败，面板显示 `browser_start_failed`。短时间内连续失败会逐步延长下一次尝试前的等待时间，日志中的 `retry_after_ms` 以毫秒计。退出程序时停止重试和网关，不再启动浏览器。
 - **`login_visible`（引导登录态）**：用户首次启动或触发重新登录时，以正常可见窗口启动并打开 `https://gemini.google.com/app`。此阶段 WXT 扩展检测到页面从 `accounts.google.com` 跳回且输入框就绪（`access: "ready"`）时，必须**立即主动推送**一次 `ext:status` 消息（不等待定时轮询）。Go 网关收到 `access: "ready"` 且当前处于 `login_visible` 时，自动调用系统窗口隐藏 API 将浏览器转入 `hidden` 状态。
 - **`hidden`（默认后台运行态）**：浏览器窗口处于隐藏/屏外非焦点状态（保持渲染活跃，不使用 `--headless` 参数），在后台静默接收 API 请求与维持标签页池。Go 在检测到 `access: "ready"` 后启动 Windows 离屏窗口助手：把主窗口移出屏幕，并把扩展为并发请求新建的所有工作窗口自动移出屏幕、不占任务栏且不抢焦点。
 - **`visible`（前台围观态）**：用户主动切换至前台观看后台执行过程时，将当前受管窗口拉回屏幕中央并置顶，实时展示自动切换档位与发送流式回复的完整过程；用户确认后可随时切换回 `hidden` 继续后台运行。
@@ -308,4 +310,5 @@ stopped ──(启动登录/配置)──► login_visible ──(检测到 acce
 - 控制面板调用 `RecentLogs()` 获取包含上次运行在内的最近 500 条记录，按写入时间从旧到新排列。每条记录包含 RFC 3339 格式的 `time`（最高纳秒精度）、级别 `level`（`INFO`、`WARN`、`ERROR`）、事件名 `event`、中文摘要 `message` 和技术详情 `details`。详情以蛇形命名字段保存字符串、数字和布尔值。`OpenLogDir()` 仅打开当前环境的日志目录，不接收路径。
 - 记录 `app.*` 与 `gateway.*` 事件，包括启动、安装 Chromium、网关运行和退出。启动失败只记录失败阶段，不保存原始错误文本或 HTTP 服务内部异常。`gateway.started` 记录实际监听端口。`gateway.chat_received` 记录通过校验的内置模型名，扩展提供的其他模型统一记为 `extension_model`。额度耗尽和恢复只在状态变化时记录。
 - 用网关生成的 `request_id` 关联排队、扩展任务和 `gateway.chat_end`；客户端自动重试会有新的 ID。终态记录路由结果、阶段、耗时和 `outcome`。错误写出前记录 `error_code`；`status` 表示逻辑 API 状态，`sse_started=true` 时 HTTP 状态可能已是 200，不能据此判定成功。`checkpoint` 区分 `not_attempted`（未进入保存或无回调）、`saved`、`skipped_no_url`（缺少精确 URL）和 `failed`。
+- `RecentLogs()` 在 `gateway.chat_dispatched` 的详情中显示进行中的页面进度，不为每个阶段写入新行。`gateway.chat_end` 保留最后上报的 `last_stage`、`visibility` 和 `focused`。`first_progress_ms` 是从开始派发到收到第一帧进度的时间。`stage_<阶段>_ms` 从网关收到对应进度帧开始计时，到下个阶段或请求结束为止，同一阶段多次出现则累计。耗时包含消息传输及调度影响，最后上报的阶段不一定是失败原因。若未收到有效进度帧，这些字段省略。
 - 扩展事件只记录握手结果、访问状态变化、断开和取消收敛等，不记每次心跳或流式增量。扩展错误只记录受控错误码，已知码与固定消息完全匹配时附上固定诊断标签；网关工具解析错误保留固定理由。不写入请求或回复正文、凭据、工具参数、附件信息明文或完整会话 URL；`request_log` 仍为后续设计。

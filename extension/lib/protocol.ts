@@ -31,7 +31,9 @@ export type RunChat = {
   conversationUrl: string;
   env?: 'prod' | 'dev';
 };
-export type ToTab = RunChat | { type: 'abort_chat'; requestId: string } | { type: 'check_quota'; requestId: string };
+export type ToTab = RunChat
+  | { type: 'wake'; id: number; active: boolean }
+  | { type: 'abort_chat'; requestId: string } | { type: 'check_quota'; requestId: string };
 
 export type QuotaStatus = { reached: boolean; resetAt?: number };
 export const QUOTA_MESSAGE = 'The managed Gemini profile has reached its usage limit.';
@@ -57,17 +59,24 @@ export function quotaStreamError(requestId: string, quota: QuotaStatus): StreamE
     quota,
   };
 }
+export type ChatStage = 'page_ready' | 'editor' | 'model' | 'effort' | 'attachments' | 'input'
+  | 'send_button' | 'click' | 'wait_response' | 'receiving';
+
 export type TabEvent = Terminal
+  | { type: 'ext:chat_progress'; requestId: string; stage: ChatStage; visibility: DocumentVisibilityState; focused: boolean }
   | { type: 'ext:stream_delta'; requestId: string; channel: 'text'; delta: string };
 export type TabReady = {
   type: 'tab:ready';
   url: string;
   resumeConversations: true;
   loggedIn: boolean;
+  pageReady: boolean;
   loginRequired?: boolean;
   quota?: QuotaStatus;
   availableModels?: string[];
 };
-export type FromTab = TabReady | { type: 'tab:event'; event: TabEvent } | { type: 'tab:quota'; requestId: string; quota?: QuotaStatus };
+export type FromTab = TabReady
+  | { type: 'tab:wait'; id: number; ms: number; requestId?: string }
+  | { type: 'tab:event'; event: TabEvent } | { type: 'tab:quota'; requestId: string; quota?: QuotaStatus };
 
 export const isSuccess = (status: number) => status >= 200 && status < 300;
