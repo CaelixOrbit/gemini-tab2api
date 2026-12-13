@@ -13,6 +13,14 @@ function invoke(method: string, ...args: unknown[]) {
   return Call.ByName(desktopService + method, ...args);
 }
 
+// Display only the service's user-facing sentence, never the underlying OS or HTTP error.
+export function serviceMessage(error: unknown, fallback: string) {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  const text = message.split(/[：:\r\n]/, 1)[0].trim();
+  return /^[\u4e00-\u9fff]/.test(text) && !/token|bearer|password|api[_ -]?key|gt2a_|[\\/=?]/i.test(text)
+    ? text : fallback;
+}
+
 export const desktop = {
   status: (): Promise<DesktopStatus> => invoke("Status"),
   copy: (target: CopyTarget) => invoke(copyTargets[target].method),
@@ -22,5 +30,8 @@ export const desktop = {
   openLogDir: () => invoke("OpenLogDir"),
   quit: () => invoke("Quit"),
   minimise: () => Window.Minimise(),
-  close: (toTray: boolean) => toTray ? Window.Hide() : Window.Close(),
+  close: () => Window.Close(),
+  autoStart: (value: boolean) => invoke("SetAutoStart", value),
+  silentStart: (value: boolean) => invoke("SetSilentStart", value),
+  closeToTray: (value: boolean) => invoke("SetCloseToTray", value),
 };

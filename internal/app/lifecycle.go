@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"sync"
 
+	"github.com/CaelixOrbit/gemini-tab2api/internal/browser"
 	"github.com/CaelixOrbit/gemini-tab2api/internal/desktop"
 	"github.com/CaelixOrbit/gemini-tab2api/internal/env"
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -15,7 +16,7 @@ import (
 const (
 	appName               = "Gemini Tab2API"
 	browserWindowControls = runtime.GOOS == "windows"
-	closeToTray           = browserWindowControls || runtime.GOOS == "darwin"
+	traySupported         = browserWindowControls || runtime.GOOS == "darwin"
 )
 
 type Assets struct {
@@ -30,7 +31,20 @@ func Run(ctx context.Context, dev bool, assets Assets) error {
 	if dev {
 		mode = env.ModeDev
 	}
-	session := desktop.NewSession(mode, Version, browserWindowControls, closeToTray)
+	session := desktop.NewSession(mode, Version, browserWindowControls, traySupported)
+	e, cfg, lock, setupErr := prepareRuntime(dev)
+	if lock != nil {
+		defer lock.Release()
+	}
+	hidden := false
+	if setupErr == nil {
+		session.Configure(e.ConfigPath, cfg)
+		// Installation requires the panel even if a previous launch was silent.
+		if traySupported && cfg.SilentStart {
+			exe, err := browser.ChromiumPath(e.DataDir)
+			hidden = err == nil && exe != ""
+		}
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -48,7 +62,7 @@ func Run(ctx context.Context, dev bool, assets Assets) error {
 		Assets: application.AssetOptions{
 			Handler: application.BundledAssetFileServer(assets.Frontend),
 		},
-		Windows:                     application.WindowsOptions{DisableQuitOnLastWindowClosed: closeToTray},
+		Windows:                     application.WindowsOptions{DisableQuitOnLastWindowClosed: traySupported},
 		Linux:                       application.LinuxOptions{ApplicationID: "com.caelix.geminitab2api"},
 		DisableDefaultSignalHandler: true,
 	})
@@ -58,7 +72,11 @@ func Run(ctx context.Context, dev bool, assets Assets) error {
 		startGateway.Do(func() {
 			go func() {
 				defer close(gatewayDone)
-				session.Finish(run(ctx, dev, session, assets.Extension))
+				if setupErr != nil {
+					session.Finish(setupErr)
+					return
+				}
+				session.Finish(run(ctx, e, cfg, session, assets.Extension))
 			}()
 		})
 		go func() {
@@ -87,13 +105,19 @@ func Run(ctx context.Context, dev bool, assets Assets) error {
 		MinWidth:         680,
 		MinHeight:        460,
 		Frameless:        true,
+		Hidden:           hidden,
 		BackgroundColour: application.NewRGB(255, 255, 255),
 	})
-	if closeToTray {
+	if traySupported {
 		window.RegisterHook(events.Common.WindowClosing, func(event *application.WindowEvent) {
-			if ctx.Err() == nil {
-				event.Cancel()
+			if ctx.Err() != nil {
+				return
+			}
+			event.Cancel()
+			if service.Status().CloseToTray {
 				window.Hide()
+			} else {
+				cancel()
 			}
 		})
 		setupTray(ctx, app, window, service, assets.Tray)

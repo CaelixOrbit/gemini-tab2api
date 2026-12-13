@@ -8,9 +8,10 @@ import (
 	"github.com/CaelixOrbit/gemini-tab2api/internal/browser"
 	"github.com/CaelixOrbit/gemini-tab2api/internal/gateway"
 	"github.com/CaelixOrbit/gemini-tab2api/internal/logs"
+	"github.com/CaelixOrbit/gemini-tab2api/internal/storage"
 )
 
-// Status is the state the desktop window can display. The API key stays in Go.
+// Status is the state the desktop window can display. Key access is separate from polling.
 type Status struct {
 	State                 string `json:"state"`
 	Mode                  string `json:"mode"`
@@ -23,6 +24,9 @@ type Status struct {
 	BrowserVisible        bool   `json:"browserVisible"`
 	BrowserAvailable      bool   `json:"browserAvailable"`
 	BrowserWindowControls bool   `json:"browserWindowControls"`
+	AutoStart             bool   `json:"autoStart"`
+	SilentStart           bool   `json:"silentStart"`
+	TraySupported         bool   `json:"traySupported"`
 	CloseToTray           bool   `json:"closeToTray"`
 	ExtensionPath         string `json:"extensionPath"`
 	Error                 string `json:"error"`
@@ -34,20 +38,23 @@ type Session struct {
 	status         Status
 	server         *gateway.Server
 	browser        *browser.ManagedBrowser
-	apiKey         string
+	config         storage.Config
+	configPath     string
 	hideWhenReady  bool
 	installRequest chan struct{}
 	journal        *logs.Store
 }
 
-func NewSession(mode, version string, browserWindowControls, closeToTray bool) *Session {
+func NewSession(mode, version string, browserWindowControls, traySupported bool) *Session {
 	return &Session{status: Status{
 		State:                 "starting",
 		Mode:                  mode,
 		Version:               version,
 		ChromiumSystem:        browser.ChromiumSystem,
 		BrowserWindowControls: browserWindowControls,
-		CloseToTray:           closeToTray,
+		TraySupported:         traySupported,
+		CloseToTray:           traySupported,
+		AutoStart:             autoStartEnabled(mode),
 	}}
 }
 
@@ -108,12 +115,11 @@ func (s *Session) EnsureChromium(ctx context.Context, dataDir string) (string, e
 	}
 }
 
-func (s *Session) GatewayStarted(server *gateway.Server, address, apiKey, extensionPath string, hideWhenReady bool) {
+func (s *Session) GatewayStarted(server *gateway.Server, address, extensionPath string, hideWhenReady bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.server = server
 	s.status.Address = address
-	s.apiKey = apiKey
 	s.status.ExtensionPath = extensionPath
 	s.hideWhenReady = hideWhenReady
 }
@@ -164,7 +170,7 @@ func (s *Session) Finish(err error) {
 	s.status.ChromiumInstall = ""
 	s.server = nil
 	s.browser = nil
-	s.apiKey = ""
+	s.config.APIKey = ""
 	s.status.Address = ""
 	s.status.BrowserAvailable = false
 	s.status.BrowserVisible = false
@@ -289,7 +295,7 @@ func (s *Service) CopyAddress() error {
 
 func (s *Service) CopyAPIKey() error {
 	s.session.mu.Lock()
-	apiKey := s.session.apiKey
+	apiKey := s.session.config.APIKey
 	s.session.mu.Unlock()
 	return s.copy(apiKey)
 }

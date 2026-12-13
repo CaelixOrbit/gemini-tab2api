@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { copyTargets, desktop } from "../services/desktop";
+import { copyTargets, desktop, serviceMessage } from "../services/desktop";
 import type { CopyTarget, DesktopStatus } from "../types";
 
 const initialStatus: DesktopStatus = {
@@ -14,6 +14,9 @@ const initialStatus: DesktopStatus = {
   browserVisible: false,
   browserAvailable: false,
   browserWindowControls: false,
+  autoStart: false,
+  silentStart: false,
+  traySupported: false,
   closeToTray: false,
   extensionPath: "",
   error: "",
@@ -60,14 +63,14 @@ export function useDesktop() {
     };
   }, []);
 
-  async function perform(action: () => Promise<unknown>, message: string) {
+  async function perform(action: () => Promise<unknown>, message: string, explain = false) {
     setBusy(true);
     setFailure("");
     try {
       await action();
       return true;
-    } catch {
-      setFailure(message);
+    } catch (error) {
+      setFailure(explain ? serviceMessage(error, message) : message);
       return false;
     } finally {
       setBusy(false);
@@ -99,11 +102,19 @@ export function useDesktop() {
     }
   }
 
-  const actions = { busy, unavailable: statusUnavailable, copied, copy, setBrowserVisible, installChromium };
+  async function setPreference(name: "autoStart" | "silentStart" | "closeToTray", value: boolean) {
+    const label = { autoStart: "开机自启", silentStart: "静默启动", closeToTray: "窗口关闭行为" }[name];
+    if (await perform(() => desktop[name](value), "无法保存" + label + "设置。", true)) {
+      statusRevision.current += 1;
+      setStatus(current => ({ ...current, [name]: value }));
+    }
+  }
+
+  const actions = { busy, unavailable: statusUnavailable, copied, copy, setBrowserVisible, installChromium, setPreference };
   return {
     status, actions, failure,
     quit: () => perform(desktop.quit, "无法退出程序。"),
     minimise: () => perform(desktop.minimise, "无法最小化窗口。"),
-    close: () => perform(() => desktop.close(status.closeToTray), "无法关闭窗口。"),
+    close: () => perform(desktop.close, "无法关闭窗口。"),
   };
 }

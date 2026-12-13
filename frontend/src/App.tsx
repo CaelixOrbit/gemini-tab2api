@@ -32,7 +32,7 @@ export default function App() {
     ? (status.version.startsWith("v") ? status.version : "v" + status.version)
     : "";
   const themeLabel = theme === "dark" ? "切换到浅色" : "切换到深色";
-  const closeLabel = status.closeToTray ? "收起到托盘" : "关闭窗口";
+  const closeLabel = status.closeToTray ? "收起到托盘" : "退出程序";
 
   return (
     <div className="app-shell" data-theme={theme}>

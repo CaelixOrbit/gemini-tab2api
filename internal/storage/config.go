@@ -13,6 +13,8 @@ import (
 )
 
 type Config struct {
+	SilentStart    bool   `json:"silent_start"`
+	CloseToTray    bool   `json:"close_to_tray"`
 	Port           int    `json:"port"`
 	APIKey         string `json:"api_key"`
 	BrowserMode    string `json:"browser_mode"`
@@ -27,6 +29,7 @@ type Config struct {
 
 func LoadOrCreateConfig(e env.Env) (Config, error) {
 	cfg := Config{
+		CloseToTray:    true,
 		Port:           e.DefaultPort,
 		BrowserMode:    "hidden",
 		MaxConcurrency: 6,
@@ -54,10 +57,14 @@ func LoadOrCreateConfig(e env.Env) (Config, error) {
 		return Config{}, err
 	}
 	cfg.APIKey = "gt2a_" + key
-	if err := writeJSON(e.ConfigPath, cfg); err != nil {
+	if err := cfg.Save(e.ConfigPath); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+func (cfg Config) Save(path string) error {
+	return writeJSON(path, cfg)
 }
 
 func randomHex(n int) (string, error) {

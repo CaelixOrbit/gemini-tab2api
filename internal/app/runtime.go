@@ -16,29 +16,32 @@ import (
 	"github.com/CaelixOrbit/gemini-tab2api/internal/storage"
 )
 
-func run(ctx context.Context, dev bool, session *desktop.Session, assets fs.FS) (err error) {
-	e, err := env.Resolve(dev)
+func prepareRuntime(dev bool) (e env.Env, cfg storage.Config, lock *env.Lock, err error) {
+	e, err = env.Resolve(dev)
 	if err != nil {
-		return err
+		return
 	}
-	if err := os.MkdirAll(e.DataDir, 0700); err != nil {
-		return err
+	if err = os.MkdirAll(e.DataDir, 0700); err != nil {
+		return
 	}
-	lock, err := env.AcquireLock(e)
+	lock, err = env.AcquireLock(e)
 	if err != nil {
-		return err
+		return
 	}
-	defer lock.Release()
+	cfg, err = storage.LoadOrCreateConfig(e)
+	return
+}
 
+func run(ctx context.Context, e env.Env, cfg storage.Config, session *desktop.Session, assets fs.FS) (err error) {
 	journal := logs.Open(e.DataDir)
 	defer journal.Close()
 	session.SetLogs(journal)
 	journal.Record(logs.Info, "app.starting", "正在启动应用", logs.Details{"env": e.Mode})
-	phase := "configuration"
+	phase := "chromium"
 	defer func() {
 		if err != nil {
 			stage := map[string]string{
-				"configuration": "读取配置", "chromium": "准备 Chromium", "database": "打开数据库", "pairing": "准备扩展配对",
+				"chromium": "准备 Chromium", "database": "打开数据库", "pairing": "准备扩展配对",
 				"gateway": "启动本地网关", "extension": "解包扩展", "close": "关闭 Chromium",
 			}
 			journal.Record(logs.Error, "app.runtime_failed", stage[phase]+"失败", logs.Details{"phase": phase})
@@ -46,11 +49,6 @@ func run(ctx context.Context, dev bool, session *desktop.Session, assets fs.FS) 
 		journal.Record(logs.Info, "app.stopped", "应用后台服务已停止", nil)
 	}()
 
-	cfg, err := storage.LoadOrCreateConfig(e)
-	if err != nil {
-		return fmt.Errorf("load configuration: %w", err)
-	}
-	phase = "chromium"
 	executable, err := session.EnsureChromium(ctx, e.DataDir)
 	if errors.Is(err, context.Canceled) {
 		return nil
@@ -126,7 +124,7 @@ func run(ctx context.Context, dev bool, session *desktop.Session, assets fs.FS) 
 	if err := storage.SyncExtension(e.ExtensionDir, assets, bootstrap); err != nil {
 		return fmt.Errorf("unpack extension: %w", err)
 	}
-	session.GatewayStarted(server, "http://"+addr.String()+"/v1", cfg.APIKey, e.ExtensionDir, cfg.BrowserMode == "hidden")
+	session.GatewayStarted(server, "http://"+addr.String()+"/v1", e.ExtensionDir, cfg.BrowserMode == "hidden")
 
 	phase = "close"
 	return superviseBrowser(ctx, executable, e, server, session, journal)
