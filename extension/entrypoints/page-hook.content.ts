@@ -1,14 +1,14 @@
 import { processSessionUrl, ProcessSessionDecoder } from '../lib/process-session';
-import { isSuccess, NET_SOURCE, type EndReason, type NetMessage, type Transport } from '../lib/protocol';
+import { isSuccess, NET_SOURCE, type EndReason, type NetMessage, type SkipReason, type StreamTotals, type Transport } from '../lib/protocol';
 
-type SkipReason = 'urlMismatch' | 'nonTextResponseType';
-type SkippedRpc = { method: string; origin: string; pathname: string };
+const utf8 = new TextEncoder();
+type SkippedRpc = { method: string };
 
 function skippedRpc(method: string, input: string | URL): SkippedRpc | undefined {
   try {
     const url = new URL(input, location.href);
     if ((url.protocol === 'https:' || url.protocol === 'http:') && /processSession|StreamGenerate|BardFrontendService/i.test(url.href)) {
-      return { method: String(method).toUpperCase(), origin: url.origin, pathname: url.pathname };
+      return { method: String(method).toUpperCase() };
     }
   } catch {}
 }
@@ -32,7 +32,7 @@ async function watchResponse(response: Response, capture: Capture) {
           for (;;) {
             const { value, done } = await reader.read();
             const chunk = decoder.decode(value, { stream: !done });
-            if (chunk) capture.push(chunk);
+            capture.push(chunk, value?.byteLength ?? 0);
             if (done) break;
           }
         } finally {
@@ -47,7 +47,7 @@ async function watchResponse(response: Response, capture: Capture) {
 }
 
 type Capture = {
-  push(chunk: string): void;
+  push(chunk: string, byteLength?: number): void;
   end(reason: EndReason, httpStatus?: number, skipReason?: SkipReason): void;
 };
 
@@ -66,19 +66,43 @@ export default defineContentScript({
       let chunks = 0;
       let bytes = 0;
       let snapshots = 0;
+      let lastReport = -Infinity;
+      let splitSurrogate = false;
+      function totals(): StreamTotals {
+        const stats = decoder.stats;
+        return {
+          chunks, bytes, tokens: stats.tokens, too_long: stats.tooLong, bad_base64: stats.badBase64,
+          no_leaf: stats.noLeaf, bad_utf8: stats.badUtf8, empty_text: stats.emptyText,
+          filtered_control: stats.filteredControl, matched: stats.matched,
+        };
+      }
       post({ ...base, phase: 'request', startedAt: performance.now() });
       return {
-        push(chunk) {
-          if (!chunk) return;
-          chunks++;
-          bytes += chunk.length;
-          for (const text of decoder.push(chunk)) {
-            post({ ...base, phase: 'snapshot', text });
-            snapshots++;
+        push(chunk, byteLength) {
+          if (byteLength || (byteLength === undefined && chunk)) {
+            chunks++;
+            if (byteLength !== undefined) bytes += byteLength;
+            else {
+              bytes += utf8.encode(chunk).byteLength;
+              // A surrogate pair split across XHR events encodes to 4 bytes, not 2 × 3.
+              if (splitSurrogate && /^[\uDC00-\uDFFF]/.test(chunk)) bytes -= 2;
+              splitSurrogate = /[\uD800-\uDBFF]$/.test(chunk);
+            }
+          }
+          if (chunk) {
+            for (const text of decoder.push(chunk)) {
+              post({ ...base, phase: 'snapshot', text });
+              snapshots++;
+            }
+          }
+          const now = performance.now();
+          if (now - lastReport >= 250) {
+            post({ ...base, phase: 'stats', totals: totals() });
+            lastReport = now;
           }
         },
         end(reason, httpStatus, skipReason) {
-          post({ ...base, phase: 'end', reason, ...(httpStatus === undefined ? {} : { httpStatus }) });
+          post({ ...base, phase: 'end', reason, totals: totals(), skip: skipReason, ...(httpStatus === undefined ? {} : { httpStatus }) });
           console.info('[gt2a:hook] stream_end', {
             id: base.id, transport, reason, httpStatus, chunks, bytes, snapshots, decodeStats: decoder.stats,
             ...(skipReason ? { skipReason } : {}),

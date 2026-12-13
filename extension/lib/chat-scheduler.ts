@@ -284,7 +284,7 @@ export function createChatScheduler() {
         const chat = chats.get(message.event.requestId);
         if (!chat || chat.port !== port) return;
         const { event } = message;
-        if (event.type === 'ext:stream_delta' || event.type === 'ext:chat_progress') {
+        if (event.type === 'ext:stream_delta' || event.type === 'ext:chat_progress' || event.type === 'ext:network_stats') {
           transmit(chat.connection, event);
         } else {
           rememberQuota(event.quota);

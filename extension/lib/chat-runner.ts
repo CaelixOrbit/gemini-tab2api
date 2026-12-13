@@ -21,7 +21,7 @@ function requireAppPage(expected: string) {
   }
 }
 
-async function waitForReply(run: Run, deadline: number, conversationUrl?: string): Promise<void> {
+async function waitForReply(run: Run, deadline: number, report: () => void, conversationUrl?: string): Promise<void> {
   const signal = run.controller.signal;
   let idleSince: number | undefined;
   while (performance.now() < deadline) {
@@ -31,6 +31,7 @@ async function waitForReply(run: Run, deadline: number, conversationUrl?: string
     const now = performance.now();
     const generating = dom.isGenerating();
     if (generating) run.stats.sawStop = true;
+    report();
     if (run.failure && (run.capture || (!generating && now - run.failure.at >= UNCONFIRMED_FAILURE_GRACE))) {
       throw run.failure.error;
     }
@@ -73,9 +74,17 @@ export function createChatRunner(
     } }, run.port);
   }
 
+  function reportNetwork(run: Run, final = false) {
+    const network = run.network.snapshot(run, final);
+    if (network) send({ type: 'tab:event', event: {
+      type: 'ext:network_stats', requestId: run.requestId, network,
+    } }, run.port);
+  }
+
   function delta(run: Run, text: string) {
     if (text) {
       run.stats.sent += text.length;
+      run.network.delta(text);
       send({ type: 'tab:event', event: {
         type: 'ext:stream_delta', requestId: run.requestId, channel: 'text', delta: text,
       } }, run.port);
@@ -107,7 +116,7 @@ export function createChatRunner(
       }, attachments, (stage) => progress(run, stage));
       progress(run, 'wait_response');
       const resumeUrl = request.conversationUrl === GEMINI_APP ? undefined : request.conversationUrl;
-      await waitForReply(run, deadline, resumeUrl);
+      await waitForReply(run, deadline, () => reportNetwork(run), resumeUrl);
       signal.throwIfAborted();
       if (resumeUrl !== undefined) requireAppPage(resumeUrl);
       delta(run, run.reply.flush());
@@ -128,6 +137,7 @@ export function createChatRunner(
         };
       }
     }
+    reportNetwork(run, true);
     active = undefined;
     console.info('[gt2a] chat', {
       id: requestId.slice(0, 8),
@@ -137,7 +147,6 @@ export function createChatRunner(
       ...(terminal.type === 'ext:stream_error' ? { code: terminal.code } : {}),
       loggedIn: dom.isLoggedIn(),
       generating: dom.isGenerating(),
-      urlPath: location.pathname,
     });
     send({ type: 'tab:event', event: terminal }, run.port);
     reportReady();

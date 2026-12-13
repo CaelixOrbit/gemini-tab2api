@@ -70,6 +70,10 @@ func (s *Server) dispatch(ext *extension, msg extensionMessage) *chatRun {
 			ext.pendingNonce = 0
 			ext.lastPong = time.Now()
 		}
+	case "ext:network_stats":
+		if run := ext.runs[msg.RequestID]; run != nil && run.progress != nil && !run.finished() {
+			run.progress.updateNetwork(msg.Network)
+		}
 	case "ext:chat_progress":
 		run := ext.runs[msg.RequestID]
 		if run != nil && run.progress != nil && !run.finished() {
@@ -92,6 +96,7 @@ func (s *Server) dispatch(ext *extension, msg extensionMessage) *chatRun {
 				return nil
 			}
 			if msg.Channel == "text" && msg.Delta != "" {
+				run.progress.receivedDelta(len(msg.Delta))
 				return run
 			}
 			return nil

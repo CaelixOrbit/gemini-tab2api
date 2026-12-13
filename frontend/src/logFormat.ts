@@ -1,3 +1,4 @@
+import { networkReport } from "./networkLog";
 import type { LogEntry } from "./types";
 
 export const levels = {
@@ -70,13 +71,17 @@ function describe(key: string, value: string | boolean | number) {
 
 export function logFields(entry: LogEntry) {
   const fields = { time: entry.time, event: entry.event, level: entry.level, ...entry.details };
-  return Object.entries(fields).map(([key, value]) => ({
+  return Object.entries(fields).flatMap(([key, value]) => typeof value === "object" || value === undefined ? [] : [{
     key, label: labels[key] ?? key, raw: String(value), description: describe(key, value),
-  }));
+  }]);
 }
 
 export function matchesLog(entry: LogEntry, query: string) {
   if (!query || entry.message.toLowerCase().includes(query)) return true;
+  const report = networkReport(entry);
+  if (report && (report.title.toLowerCase().includes(query) || report.note.toLowerCase().includes(query) ||
+    report.groups.some(group => group.title.includes(query) || group.rows.some(({ key, label, value }) =>
+      [key, label, value].join(" ").toLowerCase().includes(query))))) return true;
   return logFields(entry).some(({ key, label, raw, description }) =>
     [key, label, raw, description].join(" ").toLowerCase().includes(query));
 }

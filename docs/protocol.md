@@ -229,7 +229,11 @@ PRAGMA busy_timeout = 5000;
 - **续聊能力**：`ext:hello` 声明 `resumeConversations`，由 `gw:hello_ack` 确认。未声明能力的旧扩展不会收到准备或聊天任务；聊天请求返回 `503 extension_upgrade_required`，提示重载扩展并刷新受管 Gemini 页。
 - **按请求准备标签页**：`gw:prepare_chat` 请求已匹配的精确会话 URL，未命中时省略 URL。扩展为每个请求从标签页池中选择或新建一个独立窗口标签页（窗口内严格只有一个活动标签页），确认目标文档；找不到目标或短时导航不能确认时，准备空白 `/app` 并以该 URL 回复 `ext:chat_ready`。网关据此选择全量或后缀，并只发一次带同一确认 URL 的 `gw:chat_request`。扩展派发前核对已绑定的标签页和文档，内容脚本在点击前再核对 URL。任务发出后如果确认失效，则终止请求，不换页重发。
 - **执行进度**：扩展可在收到 `gw:chat_request` 后发送 `ext:chat_progress`，报告当前页面阶段、`document.visibilityState` 和 `document.hasFocus()`。阶段取值为 `page_ready`、`editor`、`model`、`effort`、`attachments`、`input`、`send_button`、`click`、`wait_response` 或 `receiving`，可跳过不适用的阶段。网关只接受当前连接中已派发、未结束的对应请求，忽略未知阶段和无效状态。进度仅供诊断，不延长超时、不转发给 API 客户端，也不影响旧扩展。
-- **终态唯一性**：`ext:chat_ready` 和 `ext:chat_progress` 都不是终态。准备失败可以直接返回 `ext:stream_error` 或 `ext:request_cancelled`；流式增量最终以 `ext:stream_done`、`ext:stream_error` 或 `ext:request_cancelled` 之一收尾。续聊成功必须报告与准备时相同的精确 URL。
+- **网络诊断**：`ext:network_stats` 在请求派发后上报累计快照，网关按连接和请求 ID 匹配，以最近一次有效快照替换旧值。统计不延长超时，不转发给客户端，也不改变取消和回复处理。
+  - 请求与解析计数为 `requests`（本次执行期间观察到的不同 processSession 请求总数，包含提交前的请求）、`fetch_requests`、`xhr_requests`、`chunks`、`bytes`、`tokens`、`too_long`、`bad_base64`、`no_leaf`、`bad_utf8`、`empty_text`、`filtered_control`、`matched`。
+  - 采集和输出计数为 `early`、`accepted`、`snapshots`、`dropped_snapshots`、`rejected_texts`、`texts`、`deltas` 和 `output_bytes`。`early` 按请求开始时间早于点击统计。`snapshots` 是通过候选流判定的快照数，包含 `rejected_texts`，其中有效文本计入 `texts`。提交前或非候选流的快照计入 `dropped_snapshots`。另有布尔值 `saw_stop`、可选数字 `selected_id` 和 `first_text_ms`（从点击到首段文本的毫秒数）。
+  - `offsets_ms` 记录前五个请求开始时间相对于点击的有符号毫秒偏移。数组 `ends` 最多记录五项，每项包括数字 `id`、`bytes`、`matched`、可选状态码 `status`、传输方式 `transport`（`fetch` 或 `xhr`）、结束原因 `reason`（`load`、`abort`、`error`、`timeout`）和可选跳过原因 `skip`（`urlMismatch` 或 `nonTextResponseType`）。不保留自定义字段、请求地址、正文或异常文本。
+- **终态唯一性**：`ext:chat_ready`、`ext:chat_progress` 和 `ext:network_stats` 均为非终态。准备失败可以直接返回 `ext:stream_error` 或 `ext:request_cancelled`；流式增量最终以 `ext:stream_done`、`ext:stream_error` 或 `ext:request_cancelled` 之一收尾。续聊成功必须报告与准备时相同的精确 URL。
 - **网页额度**：扩展只观察可见的输入卡片额度条，以 `quota: { reached: boolean, resetAt?: number }` 上报，不传页面文案。`resetAt` 是可确认的本地重置时刻（Unix 毫秒）。正常回复仍按原终态成功完成并保存检查点；观察到额满时可在终态同帧携带 `quota`，网关先记录后结束本轮，不取消在途回复。切离页面、普通加载、断连或重置时刻已过均不解封；仅在受管浏览器中的可用输入区确认额度条消失并上报 `access: "ready"` 和 `quota.reached: false` 时恢复。`gw:prepare_chat` 到达时，后台在导航或刷新前向当前内容脚本实时查询一次额度；目标页已是当前页时不刷新，导航后在确认页面就绪后再等约 2 秒复查一次（上一轮结束 5 秒内的请求同样复查）；查到额满就直接返回 `429 rate_limit_exceeded`，不进入派发。
 
 | 方向 / 消息 `type` | 载荷字段定义（`?` 表示可选省略） |
@@ -243,6 +247,7 @@ PRAGMA busy_timeout = 5000;
 | **E→G `ext:chat_ready`** | `requestId: string`, `conversationUrl: string`（确认的精确会话 URL 或 `https://gemini.google.com/app`） |
 | **G→E `gw:chat_request`** | `requestId: string`, `model: string`, `reasoningEffort: string`, `prompt: string`, `attachments?: { filename, mime_type, base64 }[]`, `conversationUrl: string`（同准备确认） |
 | **E→G `ext:chat_progress`** | `requestId: string`、`stage: string`（见执行进度）、`visibility: "visible" \| "hidden"`、`focused: boolean` |
+| **E→G `ext:network_stats`** | `requestId: string`、`network: object`（见网络诊断） |
 | **G→E `gw:abort_request`** | `requestId: string`（取消准备或执行） |
 | **E→G `ext:stream_delta`** | `requestId: string`, `channel: "text"`, `delta: string` |
 | **E→G `ext:stream_done`** | `requestId: string`, `source: "network"`, `conversationUrl?: string`（无有效 URL 的新会话可省略）, `quota?`（同 `ext:status`，终态仅上报额满） |
@@ -307,8 +312,14 @@ PRAGMA busy_timeout = 5000;
 ### 7.3 本地诊断日志
 
 - 每个环境使用独立的 `GeminiTab2API/<模式>/logs/` 目录。`gateway.jsonl` 按 JSON Lines 格式写入，每行一个事件，最多写入 5 MiB，轮转后保留 `gateway.1.jsonl` 和 `gateway.2.jsonl` 两份备份。旧的纯文本日志保持原样，不参与写入或读取。无法创建或写入文件时，服务仍继续运行，当前进程可查询内存记录。
-- 控制面板调用 `RecentLogs()` 获取包含上次运行在内的最近 500 条记录，按写入时间从旧到新排列。每条记录包含 RFC 3339 格式的 `time`（最高纳秒精度）、级别 `level`（`INFO`、`WARN`、`ERROR`）、事件名 `event`、中文摘要 `message` 和技术详情 `details`。详情以蛇形命名字段保存字符串、数字和布尔值。`OpenLogDir()` 仅打开当前环境的日志目录，不接收路径。
+- 控制面板调用 `RecentLogs()` 获取包含上次运行在内的最近 500 条记录，按写入时间从旧到新排列。每条记录包含 RFC 3339 格式的 `time`（最高纳秒精度）、级别 `level`（`INFO`、`WARN`、`ERROR`）、事件名 `event`、中文摘要 `message` 和技术详情 `details`。详情使用蛇形命名字段，网络诊断放在 `network` 对象中。`OpenLogDir()` 仅打开当前环境的日志目录，不接收路径。
 - 记录 `app.*` 与 `gateway.*` 事件，包括启动、安装 Chromium、网关运行和退出。启动失败只记录失败阶段，不保存原始错误文本或 HTTP 服务内部异常。`gateway.started` 记录实际监听端口。`gateway.chat_received` 记录通过校验的内置模型名，扩展提供的其他模型统一记为 `extension_model`。额度耗尽和恢复只在状态变化时记录。
 - 用网关生成的 `request_id` 关联排队、扩展任务和 `gateway.chat_end`；客户端自动重试会有新的 ID。终态记录路由结果、阶段、耗时和 `outcome`。错误写出前记录 `error_code`；`status` 表示逻辑 API 状态，`sse_started=true` 时 HTTP 状态可能已是 200，不能据此判定成功。`checkpoint` 区分 `not_attempted`（未进入保存或无回调）、`saved`、`skipped_no_url`（缺少精确 URL）和 `failed`。
 - `RecentLogs()` 在 `gateway.chat_dispatched` 的详情中显示进行中的页面进度，不为每个阶段写入新行。`gateway.chat_end` 保留最后上报的 `last_stage`、`visibility` 和 `focused`。`first_progress_ms` 是从开始派发到收到第一帧进度的时间。`stage_<阶段>_ms` 从网关收到对应进度帧开始计时，到下个阶段或请求结束为止，同一阶段多次出现则累计。耗时包含消息传输及调度影响，最后上报的阶段不一定是失败原因。若未收到有效进度帧，这些字段省略。
+- 已派发请求的 `details.network` 随运行进度更新，请求结束或取消时随 `gateway.chat_end` 保留最后快照，不单独写日志行。网关独立统计收到的非空文本增量数 `gateway_deltas` 和 UTF-8 字节数 `gateway_bytes`，可与扩展的 `deltas` 和 `output_bytes` 对照。未收到有效网络快照时只显示两项网关计数。
+- 网页已有回复而客户端未收到时，先确认是否存在扩展快照，再按以下顺序查看同一请求的详情。
+  1. 若 `requests` 为零，检查页面网络监听是否生效。若有请求但 `accepted` 为零，对照 `early` 与 `offsets_ms` 检查点击时序。
+  2. 查看 `ends` 的状态码、结束和跳过原因。有字节但 `matched` 为零时，结合 `tokens` 及各项解码失败计数，排查流格式或正文路径变化。
+  3. 有匹配但 `snapshots` 为零时，对照 `selected_id` 和 `dropped_snapshots` 检查流归属。若有快照但 `texts` 为零，查看 `rejected_texts`。
+  4. 若存在有效文本，对照扩展输出与网关接收的增量数和字节数。若一致，再检查网关终态、`sse_started` 和客户端读取。取消或中断时最后一次快照可能早于最后一个增量，单次差异不能直接证明丢包。
 - 扩展事件只记录握手结果、访问状态变化、断开和取消收敛等，不记每次心跳或流式增量。扩展错误只记录受控错误码，已知码与固定消息完全匹配时附上固定诊断标签；网关工具解析错误保留固定理由。不写入请求或回复正文、凭据、工具参数、附件信息明文或完整会话 URL；`request_log` 仍为后续设计。

@@ -31,10 +31,54 @@ export interface Actions {
   setBrowserVisible: (visible: boolean) => void;
 }
 
+export interface NetworkEnd {
+  id: number;
+  transport: "fetch" | "xhr";
+  reason: "load" | "abort" | "error" | "timeout";
+  status?: number;
+  skip?: "urlMismatch" | "nonTextResponseType";
+  bytes: number;
+  matched: number;
+}
+
+export interface NetworkStats {
+  requests?: number;
+  fetch_requests?: number;
+  xhr_requests?: number;
+  chunks?: number;
+  bytes?: number;
+  tokens?: number;
+  too_long?: number;
+  bad_base64?: number;
+  no_leaf?: number;
+  bad_utf8?: number;
+  empty_text?: number;
+  filtered_control?: number;
+  matched?: number;
+  early?: number;
+  accepted?: number;
+  snapshots?: number;
+  dropped_snapshots?: number;
+  rejected_texts?: number;
+  texts?: number;
+  deltas?: number;
+  output_bytes?: number;
+  gateway_deltas?: number;
+  gateway_bytes?: number;
+  saw_stop?: boolean;
+  selected_id?: number;
+  first_text_ms?: number;
+  offsets_ms?: number[];
+  ends?: NetworkEnd[];
+}
+
 export interface LogEntry {
   time: string;
   level: "INFO" | "WARN" | "ERROR";
   event: string;
   message: string;
-  details: Record<string, string | number | boolean>;
+  details: {
+    network?: NetworkStats;
+    [key: string]: string | number | boolean | NetworkStats | undefined;
+  };
 }

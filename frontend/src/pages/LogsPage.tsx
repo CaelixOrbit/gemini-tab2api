@@ -4,11 +4,36 @@ import { Icon } from "../components/DesktopIcons";
 import { useRecentLogs } from "../hooks/useRecentLogs";
 import { levels, logFields, matchesLog } from "../logFormat";
 import { desktop } from "../services/desktop";
+import { networkReport } from "../networkLog";
 import type { LogEntry } from "../types";
 
 const timeFormat = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
 });
+
+function NetworkDetails({ entry }: { entry: LogEntry }) {
+  const report = networkReport(entry);
+  if (!report) return null;
+  return (
+    <section className="network-report">
+      <h3>{report.title}</h3>
+      {report.note && <p>{report.note}</p>}
+      {report.groups.map(group => (
+        <div key={group.title}>
+          <h4>{group.title}</h4>
+          <dl>
+            {group.rows.map(row => (
+              <div key={row.key} className={row.wide ? "wide" : undefined}>
+                <dt title={row.key}>{row.label}</dt>
+                <dd>{row.value}</dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+      ))}
+    </section>
+  );
+}
 
 const LogRow = memo(function LogRow({ entry }: { entry: LogEntry }) {
   const [open, setOpen] = useState(false);
@@ -22,6 +47,7 @@ const LogRow = memo(function LogRow({ entry }: { entry: LogEntry }) {
           <span>{entry.message}</span>
           <Icon name="arrow" size={13} />
         </summary>
+        {open && <NetworkDetails entry={entry} />}
         {open && (
           <dl>
             {logFields(entry).map(({ key, label, description, raw }) => (

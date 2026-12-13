@@ -17,6 +17,7 @@ var stageNames = map[string]string{
 // Shared by the WebSocket reader, HTTP handler and desktop log reader.
 // Never call the server or journal while holding this lock.
 type chatProgress struct {
+	network                    networkDetails
 	mu                         sync.Mutex
 	dispatched, since, stopped time.Time
 	first                      time.Duration
@@ -60,17 +61,18 @@ func (p *chatProgress) stop() {
 func (p *chatProgress) snapshot() logs.Details {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	details := logs.Details{"network": p.network}
 	if p.stage == "" {
-		return nil
+		return details
 	}
 	until := p.stopped
 	if until.IsZero() {
 		until = time.Now()
 	}
-	details := logs.Details{
-		"last_stage": p.stage, "visibility": p.visibility, "focused": p.focused,
-		"first_progress_ms": p.first.Milliseconds(),
-	}
+	details["last_stage"] = p.stage
+	details["visibility"] = p.visibility
+	details["focused"] = p.focused
+	details["first_progress_ms"] = p.first.Milliseconds()
 	for stage, elapsed := range p.elapsed {
 		details["stage_"+stage+"_ms"] = elapsed.Milliseconds()
 	}

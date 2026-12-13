@@ -1,0 +1,99 @@
+import type { LogEntry, NetworkEnd, NetworkStats } from "./types";
+
+const endLabels = { load: "加载结束", abort: "已中断", error: "传输错误", timeout: "超时" };
+const skipLabels = { urlMismatch: "响应地址不匹配", nonTextResponseType: "非文本响应" };
+
+function endSummary(end: NetworkEnd) {
+  return [
+    end.transport === "fetch" ? "Fetch" : "XHR",
+    end.status ? "HTTP " + end.status : "无 HTTP 状态",
+    endLabels[end.reason],
+    end.bytes + " 字节",
+    end.matched + " 段解码文本",
+    end.skip && skipLabels[end.skip],
+  ].filter(Boolean).join(" · ");
+}
+
+// Counts describe different boundaries. A metadata token without a text field
+// is common and does not by itself imply a decoding error.
+function diagnosticNote(n: NetworkStats, entry: LogEntry) {
+  if (n.requests === undefined) return "尚未收到扩展的网络统计，仅显示网关接收量。";
+  if (entry.event === "gateway.chat_dispatched") return "正在采集，以下为最近一次上报的统计。";
+  if (entry.details.outcome === "success") return "";
+  if (!n.requests) return "未观察到网络请求。请检查提交状态和网络监听。";
+  if (!n.accepted) return "没有请求进入候选流。请检查请求开始时间与点击发送的偏移。";
+  if (!n.bytes) return "未记录响应数据。请检查 HTTP 状态和传输结束原因。";
+  if (!n.matched) return "已收到响应数据，尚未解码出正文。请检查传输是否完整及字段匹配情况。";
+  if (!n.texts) return "已解码出文本，但未得到有效快照。请检查请求关联和文本过滤。";
+  if (!n.deltas) return "已有有效快照，扩展尚未输出回复片段。请检查缓冲与结束状态。";
+  if (n.gateway_deltas === 0) return "扩展已输出片段，网关尚未记录接收。请检查扩展连接。";
+  return "";
+}
+
+interface Row {
+  key: string;
+  label: string;
+  value: string;
+  wide?: boolean;
+}
+
+export function networkReport(entry: LogEntry) {
+  const n = entry.details.network;
+  if (!n || (entry.event !== "gateway.chat_dispatched" && entry.event !== "gateway.chat_end")) return;
+
+  const groups: { title: string; rows: Row[] }[] = [];
+  let rows: Row[] = [];
+  function group(title: string) {
+    rows = [];
+    groups.push({ title, rows });
+  }
+  function add(key: keyof NetworkStats, label: string, unit = "") {
+    const value = n?.[key];
+    if (typeof value === "number") rows.push({ key, label, value: unit ? value + " " + unit : String(value) });
+  }
+
+  if (n.requests !== undefined) {
+    group("网络捕获");
+    add("requests", "请求总数", "次");
+    add("fetch_requests", "Fetch", "次");
+    add("xhr_requests", "XHR", "次");
+    add("chunks", "响应块", "个");
+    add("bytes", "接收数据", "字节");
+    rows.push({ key: "saw_stop", label: "检测到生成状态", value: n.saw_stop ? "是" : "否" });
+    n.ends?.forEach((end, index) => rows.push({
+      key: ["ends", index, end.reason, end.skip].filter(item => item !== undefined).join("."), label: "结束流 #" + end.id,
+      value: endSummary(end), wide: true,
+    }));
+
+    group("响应解码");
+    add("tokens", "候选字符串", "个");
+    add("matched", "解码出文本", "段");
+    add("too_long", "字符串超长", "个");
+    add("bad_base64", "无效 Base64", "个");
+    add("no_leaf", "未匹配文本字段", "个");
+    add("bad_utf8", "无效 UTF-8", "段");
+    add("empty_text", "空文本", "段");
+    add("filtered_control", "含控制字符", "段");
+
+    group("请求关联");
+    add("early", "提前发起", "次");
+    add("accepted", "候选请求", "次");
+    if (n.offsets_ms?.length) {
+      const offsets = n.offsets_ms.map(ms => (ms > 0 ? "+" : "") + ms).join("、");
+      rows.push({ key: "offsets_ms", label: "请求相对点击偏移", value: offsets + " 毫秒", wide: true });
+    }
+    add("selected_id", "选中流 ID");
+    add("first_text_ms", "首段文本延迟", "毫秒");
+    add("snapshots", "候选流快照", "个");
+    add("dropped_snapshots", "未关联快照", "个");
+    add("rejected_texts", "文本过滤丢弃", "个");
+    add("texts", "有效快照", "个");
+  }
+  group("回复输出");
+  add("deltas", "扩展发送片段", "个");
+  add("output_bytes", "扩展发送量", "字节");
+  add("gateway_deltas", "网关接收片段", "个");
+  add("gateway_bytes", "网关接收量", "字节");
+
+  return { title: "processSession 网络诊断", note: diagnosticNote(n, entry), groups };
+}

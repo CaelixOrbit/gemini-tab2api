@@ -8,6 +8,20 @@ export const isGeminiApp = (url = '') => url === GEMINI_APP || GEMINI_CONVERSATI
 
 export type Transport = 'fetch' | 'xhr';
 export type EndReason = 'load' | 'abort' | 'timeout' | 'error';
+export type SkipReason = 'urlMismatch' | 'nonTextResponseType';
+export type StreamTotals = {
+  chunks: number; bytes: number; tokens: number; too_long: number; bad_base64: number;
+  no_leaf: number; bad_utf8: number; empty_text: number; filtered_control: number; matched: number;
+};
+export type NetworkStats = StreamTotals & {
+  requests: number; fetch_requests: number; xhr_requests: number;
+  early: number; accepted: number; snapshots: number; dropped_snapshots: number; rejected_texts: number;
+  texts: number; deltas: number; output_bytes: number; saw_stop: boolean;
+  selected_id?: number; first_text_ms?: number; offsets_ms: number[];
+  ends: { id: number; transport: Transport; reason: EndReason; status?: number; skip?: SkipReason;
+    bytes: number; matched: number }[];
+};
+
 export type NetMessage = {
   source: typeof NET_SOURCE;
   endpoint: 'process_session';
@@ -16,7 +30,8 @@ export type NetMessage = {
 } & (
   | { phase: 'request'; startedAt: number }
   | { phase: 'snapshot'; text: string }
-  | { phase: 'end'; reason: EndReason; httpStatus?: number }
+  | { phase: 'stats'; totals: StreamTotals }
+  | { phase: 'end'; reason: EndReason; httpStatus?: number; skip?: SkipReason; totals: StreamTotals }
 );
 
 export type Attachment = { filename: string; mime_type: string; base64: string };
@@ -63,6 +78,7 @@ export type ChatStage = 'page_ready' | 'editor' | 'model' | 'effort' | 'attachme
   | 'send_button' | 'click' | 'wait_response' | 'receiving';
 
 export type TabEvent = Terminal
+  | { type: 'ext:network_stats'; requestId: string; network: NetworkStats }
   | { type: 'ext:chat_progress'; requestId: string; stage: ChatStage; visibility: DocumentVisibilityState; focused: boolean }
   | { type: 'ext:stream_delta'; requestId: string; channel: 'text'; delta: string };
 export type TabReady = {

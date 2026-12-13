@@ -1,6 +1,9 @@
 package gateway
 
-import "regexp"
+import (
+	"encoding/json"
+	"regexp"
+)
 
 const (
 	resumeCapability = "resumeConversations"
@@ -40,20 +43,21 @@ type quotaStatus struct {
 }
 
 type extensionMessage struct {
-	Type            string       `json:"type"`
-	Nonce           *uint64      `json:"nonce"`
-	Access          string       `json:"access"`
-	Quota           *quotaStatus `json:"quota"`
-	AvailableModels []string     `json:"availableModels"`
-	RequestID       string       `json:"requestId"`
-	ConversationURL string       `json:"conversationUrl"`
-	Stage           string       `json:"stage"`
-	Visibility      string       `json:"visibility"`
-	Focused         *bool        `json:"focused"`
-	Channel         string       `json:"channel"`
-	Delta           string       `json:"delta"`
-	Code            string       `json:"code"`
-	Message         string       `json:"message"`
-	HTTPStatus      int          `json:"httpStatus"`
-	RetryAfterSec   int          `json:"retryAfterSec"`
+	Network         json.RawMessage `json:"network"`
+	Type            string          `json:"type"`
+	Nonce           *uint64         `json:"nonce"`
+	Access          string          `json:"access"`
+	Quota           *quotaStatus    `json:"quota"`
+	AvailableModels []string        `json:"availableModels"`
+	RequestID       string          `json:"requestId"`
+	ConversationURL string          `json:"conversationUrl"`
+	Stage           string          `json:"stage"`
+	Visibility      string          `json:"visibility"`
+	Focused         *bool           `json:"focused"`
+	Channel         string          `json:"channel"`
+	Delta           string          `json:"delta"`
+	Code            string          `json:"code"`
+	Message         string          `json:"message"`
+	HTTPStatus      int             `json:"httpStatus"`
+	RetryAfterSec   int             `json:"retryAfterSec"`
 }
