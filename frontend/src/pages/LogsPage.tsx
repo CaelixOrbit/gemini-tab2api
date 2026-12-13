@@ -1,4 +1,4 @@
-import { memo, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Card } from "../components/Controls";
 import { Icon } from "../components/DesktopIcons";
 import { useRecentLogs } from "../hooks/useRecentLogs";
@@ -10,15 +10,12 @@ const timeFormat = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
 });
 
-const LogRow = memo(function LogRow({ entry, pause }: { entry: LogEntry; pause: () => void }) {
+const LogRow = memo(function LogRow({ entry }: { entry: LogEntry }) {
   const [open, setOpen] = useState(false);
   const level = levels[entry.level];
   return (
     <li>
-      <details onToggle={(event) => {
-        setOpen(event.currentTarget.open);
-        if (event.currentTarget.open) pause();
-      }}>
+      <details onToggle={(event) => setOpen(event.currentTarget.open)}>
         <summary>
           <time dateTime={entry.time} title={entry.time}>{timeFormat.format(new Date(entry.time))}</time>
           <strong data-tone={level.tone}>{level.text}</strong>
@@ -44,8 +41,19 @@ const LogRow = memo(function LogRow({ entry, pause }: { entry: LogEntry; pause: 
 });
 
 export const LogsPage = memo(function LogsPage() {
-  const logs = useRecentLogs();
   const list = useRef<HTMLOListElement>(null);
+  const anchor = useRef<{ row: Element; offset: number } | null>(null);
+  const [paused, setPaused] = useState(false);
+  const [lastSeen, setLastSeen] = useState<string | null>(null);
+  const beforeUpdate = useCallback(() => {
+    const el = list.current;
+    if (!el) return;
+    // Expanded details and wrapped summaries have variable heights.
+    const top = el.getBoundingClientRect().top + el.clientTop;
+    const row = Array.from(el.children).find(item => item.getBoundingClientRect().bottom > top);
+    anchor.current = row ? { row, offset: row.getBoundingClientRect().top - top } : null;
+  }, []);
+  const logs = useRecentLogs(beforeUpdate);
   const [level, setLevel] = useState("");
   const [keyword, setKeyword] = useState("");
   const [directoryError, setDirectoryError] = useState("");
@@ -59,21 +67,61 @@ export const LogsPage = memo(function LogsPage() {
     }
   }
 
-  function follow() {
+  function jumpToLatest(keepPaused: boolean) {
     if (list.current) list.current.scrollTop = 0;
-    logs.follow();
+    anchor.current = null;
+    setPaused(keepPaused);
+    setLastSeen(keepPaused ? newest : null);
+  }
+
+  function pause() {
+    setPaused(true);
+    setLastSeen(previous => previous ?? newest);
   }
 
   const query = keyword.trim().toLowerCase();
   const filtered = useMemo(() => logs.entries.filter((entry) =>
     (!level || entry.level === level) && matchesLog(entry, query)), [logs.entries, level, query]);
   const failure = logs.failure || directoryError;
+  const newest = logs.entries[0]?.key ?? "";
+
+  function trackScroll() {
+    if (paused) return;
+    if (!list.current || list.current.scrollTop <= 1) setLastSeen(null);
+    else setLastSeen(previous => previous ?? newest);
+  }
+
+  useLayoutEffect(() => {
+    const el = list.current;
+    const saved = anchor.current;
+    anchor.current = null;
+    if (!el || !saved || lastSeen === null) return;
+    if (el.contains(saved.row)) {
+      el.scrollTop += saved.row.getBoundingClientRect().top - el.getBoundingClientRect().top - el.clientTop - saved.offset;
+    } else {
+      // The previous anchor aged out of the 500-entry window.
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [logs.entries, lastSeen]);
+
+  useLayoutEffect(() => {
+    if (list.current) list.current.scrollTop = 0;
+    if (!paused) setLastSeen(null);
+  }, [level, query]);
+
+  // The marker is unfiltered, so unrelated log levels do not inflate the badge.
+  const newCount = useMemo(() => {
+    if (lastSeen === null) return 0;
+    const index = logs.entries.findIndex(entry => entry.key === lastSeen);
+    const unseen = new Set(index < 0 ? logs.entries : logs.entries.slice(0, index));
+    return filtered.filter(entry => unseen.has(entry)).length;
+  }, [logs.entries, filtered, lastSeen]);
 
   return (
     <Card title="最近日志" right={
       <div className="log-actions">
-        <button type="button" className="button" disabled={logs.loading} onClick={logs.paused ? follow : logs.pause}>
-          {logs.paused ? (logs.hasUpdates ? "查看新日志" : "跟随最新") : "暂停滚动"}
+        <button type="button" className="button" disabled={logs.loading} onClick={paused ? () => jumpToLatest(false) : pause}>
+          {paused ? "恢复跟随" : "暂停跟随"}
         </button>
         <button type="button" className="button" onClick={logs.refresh} disabled={logs.loading}>
           <Icon name="refresh" size={14} />{logs.loading ? "刷新中" : "刷新"}
@@ -90,15 +138,16 @@ export const LogsPage = memo(function LogsPage() {
         </select>
         <input type="search" aria-label="搜索日志" placeholder="搜索摘要、事件或详情" value={keyword}
           onChange={(event) => setKeyword(event.target.value)} />
-        <span role="status">{filtered.length} / {logs.entries.length} 条</span>
+        {newCount > 0 ? (
+          <button type="button" className="link-button" onClick={() => jumpToLatest(paused)}>↑ {newCount} 条新日志</button>
+        ) : <span role="status">{filtered.length} / {logs.entries.length} 条</span>}
       </div>
       {failure && <p className="log-failure" role="alert">{failure}</p>}
       {filtered.length > 0 ? (
         <ol ref={list} className="log-list" aria-label="日志记录" tabIndex={0}
-          onScroll={(event) => { if (event.currentTarget.scrollTop > 1) logs.pause(); }}
-          onPointerDown={logs.pause}>
-          {filtered.map((entry, index) => (
-            <LogRow key={entry.time + "-" + (filtered.length - index)} entry={entry} pause={logs.pause} />
+          onScroll={trackScroll}>
+          {filtered.map(entry => (
+            <LogRow key={entry.key} entry={entry} />
           ))}
         </ol>
       ) : !logs.loading && !failure && (

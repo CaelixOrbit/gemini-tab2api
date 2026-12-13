@@ -2,19 +2,21 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { desktop } from "../services/desktop";
 import type { LogEntry } from "../types";
 
-// A dispatch can advance without appending a new row. Even when scrolling is
-// paused, refresh its details without inserting, removing or reordering rows.
-function updateProgress(current: LogEntry[], next: LogEntry[]) {
-  const live = new Map(next.filter(entry => entry.event === "gateway.chat_dispatched" && entry.details?.last_stage)
-    .map(entry => [entry.details.request_id, entry] as const));
-  if (!live.size) return current;
-  return current.map(entry => entry.event === "gateway.chat_dispatched"
-    ? live.get(entry.details?.request_id) ?? entry : entry);
+type Row = LogEntry & { key: string };
+
+// Assign keys before filtering. Dispatch progress changes details in place.
+function rows(entries: LogEntry[]): Row[] {
+  const occurrences = new Map<string, number>();
+  return entries.map(entry => {
+    const id = [entry.time, entry.event, entry.details?.request_id, entry.details?.connection_id].join("/");
+    const occurrence = occurrences.get(id) ?? 0;
+    occurrences.set(id, occurrence + 1);
+    return { ...entry, key: id + "/" + occurrence };
+  }).reverse();
 }
 
-export function useRecentLogs() {
-  const [latest, setLatest] = useState<LogEntry[]>([]);
-  const [snapshot, setSnapshot] = useState<LogEntry[] | null>(null);
+export function useRecentLogs(beforeUpdate: () => void) {
+  const [entries, setEntries] = useState<Row[]>([]);
   const [loading, setLoading] = useState(true);
   const [failure, setFailure] = useState("");
   const reading = useRef(false);
@@ -25,10 +27,8 @@ export function useRecentLogs() {
     if (manual) setLoading(true);
     try {
       const logs = await desktop.recentLogs();
-      const next = logs.slice().reverse();
-      setLatest(current => !manual && next.length === current.length && next[0]?.time === current[0]?.time
-        ? updateProgress(current, next) : next);
-      setSnapshot(current => current && (manual ? next : updateProgress(current, next)));
+      beforeUpdate();
+      setEntries(rows(logs));
       setFailure("");
     } catch {
       setFailure("无法读取日志，请刷新重试。");
@@ -36,7 +36,7 @@ export function useRecentLogs() {
       reading.current = false;
       setLoading(false);
     }
-  }, []);
+  }, [beforeUpdate]);
 
   useEffect(() => {
     const poll = () => {
@@ -51,14 +51,5 @@ export function useRecentLogs() {
     };
   }, [refresh]);
 
-  // Hold the displayed records, even if they leave the backend's rolling window.
-  const pause = useCallback(() => setSnapshot(current => current ?? latest), [latest]);
-  return {
-    entries: snapshot ?? latest, loading, failure,
-    paused: snapshot !== null,
-    hasUpdates: snapshot !== null && snapshot[0]?.time !== latest[0]?.time,
-    pause,
-    follow: () => setSnapshot(null),
-    refresh: () => refresh(true),
-  };
+  return { entries, loading, failure, refresh: () => refresh(true) };
 }
