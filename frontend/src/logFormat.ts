@@ -49,6 +49,7 @@ const translations: Record<string, string> = {
   extension_disconnected: "扩展连接中断", heartbeat_timeout: "心跳超时", peer_closed: "对端关闭连接",
   network_timeout: "网络超时", reply_wait_timeout: "等待回复超时", rate_limit_exceeded: "已达到使用限制",
   quota_reached: "额度已用尽", gemini_quota_reached: "Gemini 额度已用尽", gemini_login_required: "需要登录 Gemini",
+  gemini_network_reply_inconsistent: "Gemini 改写了已发送的回复",
   gemini_reply_timeout: "Gemini 回复超时", gemini_tab_unavailable: "Gemini 标签页不可用",
   invalid_tool_call: "工具调用格式无效", upstream_http_failure: "上游请求失败", reply_transport_interrupted: "回复传输中断",
 };

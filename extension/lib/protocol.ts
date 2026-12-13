@@ -17,6 +17,7 @@ export type NetworkStats = StreamTotals & {
   requests: number; fetch_requests: number; xhr_requests: number;
   early: number; accepted: number; snapshots: number; dropped_snapshots: number; rejected_texts: number;
   texts: number; deltas: number; output_bytes: number; saw_stop: boolean;
+  rewrites: number; emitted_rewrite: boolean; last_rewrite_start?: number; last_rewrite_length?: number;
   selected_id?: number; first_text_ms?: number; offsets_ms: number[];
   ends: { id: number; transport: Transport; reason: EndReason; status?: number; skip?: SkipReason;
     bytes: number; matched: number }[];
@@ -41,6 +42,7 @@ export type RunChat = {
   requestId: string;
   model: string;
   reasoningEffort: string;
+  stream?: boolean;
   prompt: string;
   attachments?: Attachment[];
   conversationUrl: string;

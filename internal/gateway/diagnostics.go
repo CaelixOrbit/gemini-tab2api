@@ -104,6 +104,8 @@ func chatFailure(code, reason string) string {
 		return "请先登录 Gemini"
 	case "gemini_account_restricted", "gemini_access_denied":
 		return "当前账号无法访问 Gemini"
+	case "gemini_network_reply_inconsistent":
+		return "Gemini 改写了已发送的回复，请丢弃本次结果并使用非流式请求重试"
 	case "gemini_reply_timeout", "gemini_prepare_timeout":
 		return "等待 Gemini 响应超时"
 	case "extension_unavailable", "extension_disconnected":
@@ -132,7 +134,7 @@ func extensionLogCode(code string) string {
 	switch code {
 	case "bridge_busy", "unsupported_model", "unsupported_reasoning_effort", "rate_limit_exceeded",
 		"gemini_login_required", "gemini_account_restricted", "gemini_access_denied", "gemini_conversation_changed",
-		"gemini_tab_unavailable", "gemini_ui_unavailable", "gemini_rpc_error", "gemini_reply_timeout", "gemini_reply_unavailable",
+		"gemini_tab_unavailable", "gemini_ui_unavailable", "gemini_rpc_error", "gemini_reply_timeout", "gemini_reply_unavailable", "gemini_network_reply_inconsistent",
 		"gemini_attachment_input_failed", "gemini_attachment_ui_unavailable", "gemini_attachment_unconfirmed", "gemini_attachment_upload_failed":
 		return code
 	default:

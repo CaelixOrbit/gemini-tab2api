@@ -73,7 +73,7 @@ export class NetworkDiagnostic {
 
   snapshot(run: Run, final: boolean): NetworkStats | undefined {
     const now = performance.now();
-    const { stats, submittedAt } = run;
+    const { stats, submittedAt, reply } = run;
     if (!final && (now - this.lastReport < 250 || (!this.dirty && this.sawStop === stats.sawStop))) return;
     this.lastReport = now;
     this.dirty = false;
@@ -91,6 +91,8 @@ export class NetworkDiagnostic {
       early, accepted: stats.accepted, snapshots: stats.snapshots, dropped_snapshots: stats.droppedSnapshots + this.earlySnapshots,
       rejected_texts: stats.rejectedTexts, texts: stats.texts, deltas: this.deltas, output_bytes: this.outputBytes,
       saw_stop: stats.sawStop, selected_id: this.selectedId, first_text_ms: this.firstTextMs, offsets_ms: offsets,
+      rewrites: reply.rewrites, emitted_rewrite: reply.emittedRewrite,
+      last_rewrite_start: reply.lastRewriteStart, last_rewrite_length: reply.lastRewriteLength,
       ends: this.ends.slice(),
     };
   }

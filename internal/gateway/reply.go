@@ -82,8 +82,10 @@ func (s *Server) relayChat(ctx context.Context, ext *extension, run *chatRun, re
 			}
 			return newAPIError(http.StatusGatewayTimeout, "gemini_reply_timeout", "Gemini did not finish replying in time."), true
 		case delta := <-run.deltas:
-			if run.finished() && run.result.Code == "gemini_account_restricted" {
-				return accessError("restricted"), false
+			if run.finished() {
+				if fault := run.result.immediateFailure(); fault != nil {
+					return fault, false
+				}
 			}
 			if fault, ok := reply.add(delta); !ok {
 				return fault, true
@@ -120,12 +122,26 @@ func (r *chatReply) writeContent(text string) bool {
 	return !r.stream || (r.beginStream() == nil && r.writeChunk(chatChoice{Delta: &chatDelta{Content: text}}) == nil)
 }
 
+// Never start or extend SSE with queued text invalidated by the terminal frame.
+func (m extensionMessage) immediateFailure() *apiError {
+	if m.Type != "ext:stream_error" {
+		return nil
+	}
+	switch m.Code {
+	case "gemini_account_restricted":
+		return accessError("restricted")
+	case "gemini_network_reply_inconsistent":
+		return m.apiError()
+	}
+	return nil
+}
+
 func (r *chatReply) complete(ctx context.Context, run *chatRun) *apiError {
 	if ctx.Err() != nil {
 		return nil
 	}
-	if run.result.Code == "gemini_account_restricted" {
-		return accessError("restricted")
+	if fault := run.result.immediateFailure(); fault != nil {
+		return fault
 	}
 	for len(run.deltas) > 0 {
 		if fault, ok := r.add(<-run.deltas); !ok {
@@ -273,6 +289,11 @@ func estimateTokens(chars int) int {
 }
 
 func (m extensionMessage) apiError() *apiError {
+	if m.Code == "gemini_network_reply_inconsistent" {
+		fault := newAPIError(http.StatusBadGateway, m.Code, "Gemini rewrote previously emitted text. Discard this response and retry with stream=false.")
+		fault.external = true
+		return fault
+	}
 	status := m.HTTPStatus
 	switch status {
 	case 400, 401, 403, 409, 413, 429, 502, 503, 504:

@@ -2,6 +2,7 @@ import { delay } from './tab-clock';
 import type { Browser } from 'wxt/browser';
 import * as dom from './gemini-dom';
 import { submit } from './gemini-submit';
+import { ReplyInconsistentError } from './reply-buffer';
 import { createRun, markSubmitted, observeReplies, type Run } from './reply-capture';
 import {
   GEMINI_APP, GEMINI_CONVERSATION, isGeminiApp, quotaStreamError, type ChatStage, type FromTab, type RunChat, type Terminal,
@@ -26,6 +27,7 @@ async function waitForReply(run: Run, deadline: number, report: () => void, conv
   let idleSince: number | undefined;
   while (performance.now() < deadline) {
     signal.throwIfAborted();
+    if (run.inconsistency) throw run.inconsistency;
     if (conversationUrl !== undefined) requireAppPage(conversationUrl);
     else if (dom.hasLoginPrompt()) throw dom.loginError();
     const now = performance.now();
@@ -55,6 +57,7 @@ async function waitForReply(run: Run, deadline: number, report: () => void, conv
     await delay(100, signal);
   }
   signal.throwIfAborted();
+  if (run.inconsistency) throw run.inconsistency;
   if (run.snapshotAt === undefined) {
     throw new dom.GeminiError('gemini_reply_unavailable', 'No Gemini reply was received from the network.', 504);
   }
@@ -153,7 +156,9 @@ export function createChatRunner(
         }
         terminal = { type: 'ext:request_cancelled', requestId };
       } else {
-        const failure = error instanceof dom.GeminiError ? error :
+        const failure = run.inconsistency || error instanceof ReplyInconsistentError
+          ? new dom.GeminiError('gemini_network_reply_inconsistent', 'Gemini rewrote previously emitted reply text. The request was not retried.', 502)
+          : error instanceof dom.GeminiError ? error :
           new dom.GeminiError('gemini_ui_unavailable', 'Gemini page interaction failed.', 503);
         terminal = failure.quota?.reached ? quotaStreamError(requestId, failure.quota) : {
           type: 'ext:stream_error', requestId, code: failure.code, message: failure.message, httpStatus: failure.httpStatus,

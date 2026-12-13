@@ -118,9 +118,9 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 针对 Gemini 网页端在流式生成过程中会对末尾 URL 进行自动补全和超链接改写的特性，输出缓冲器对累计正文快照执行轻量边界保护：
 
 - **尾部观察窗口**：保留最末尾 `64` 个 UTF-16 单元留在本地缓冲队列中暂不发出，仅释放前面的稳定前缀，并通过 `Intl.Segmenter` 对齐至字素簇（Grapheme Cluster）边界。
-- **仅针对链接与 URL 扫描**：缓冲扫描器**只识别 Markdown 链接 `[...](...)` 与裸 `http(s)://` 网址**（不扫描 `$` 数学公式或代码块，彻底防止代码变量如 `$PATH`、`$var` 误触发卡顿）。若观察窗口内存在未闭合的 `[` 或未结束的 `http(s)://`，将切分点回退至该链接起始位置之前暂扣，待闭合括号 `)`、空格或换行出现后再整条放行。
-- **防死锁上限与历史微调容错**：当代码数组下标等普通方括号导致未闭合长度超过 `512` 字符时，强制解除暂扣并放行；若 Gemini 在生成后期微调了已发出的历史前缀，直接忽略前缀差异并继续推进偏移量，不中断报错。
-- **终态释放**：请求完成时执行 `flush()` 释放缓冲队列中的全部剩余文本。
+- **链接动态保护**：未闭合的 Markdown 链接与裸 HTTP(S) 网址跨越观察窗口时，暂扣范围随链接增长，不按固定字符数截断。确认边界后再释放稳定内容。
+- **流式一致性**：每次收到累计快照时，已发送的前缀必须保持一致。尚在缓冲区内的改写以最新快照为准。若改写触及已发送前缀，扩展发送 `gemini_network_reply_inconsistent`，网关停止输出正文，不保存续聊检查点。尚未开始 SSE 时返回 HTTP 502；已开始时发送错误帧并以 `[DONE]` 结束。客户端应丢弃本次结果，可改用非流式请求重试。
+- **最终快照**：流式请求正常完成时通过 `flush()` 释放未发送的剩余文本。非流式请求不发送中间版本，仅在完成时使用最终正文快照，避免将不同版本的片段拼接到一起。
 
 ### 3.4 完成判定条件
 
@@ -244,6 +244,7 @@ PRAGMA busy_timeout = 5000;
 - **网络诊断**：`ext:network_stats` 在请求派发后上报累计快照，网关按连接和请求 ID 匹配，以最近一次有效快照替换旧值。统计不延长超时，不转发给客户端，也不改变取消和回复处理。
   - 请求与解析计数为 `requests`（本次执行期间观察到的不同 processSession 请求总数，包含提交前的请求）、`fetch_requests`、`xhr_requests`、`chunks`、`bytes`、`tokens`、`too_long`、`bad_base64`、`no_leaf`、`bad_utf8`、`empty_text`、`filtered_control`、`matched`。
   - 采集和输出计数为 `early`、`accepted`、`snapshots`、`dropped_snapshots`、`rejected_texts`、`texts`、`deltas` 和 `output_bytes`。`early` 按请求开始时间早于点击统计。`snapshots` 是通过候选流判定的快照数，包含 `rejected_texts`，其中有效文本计入 `texts`。提交前或非候选流的快照计入 `dropped_snapshots`。另有布尔值 `saw_stop`、可选数字 `selected_id` 和 `first_text_ms`（从点击到首段文本的毫秒数）。
+  - `rewrites` 记录累计改写次数。`last_rewrite_start` 和 `last_rewrite_length` 为可选非负整数，分别表示最近一次改写在上一份快照中的起点与被替换长度，按 UTF-16 代码单元计算。`emitted_rewrite` 表示是否改写了已发出的前缀。不记录正文片段。
   - `offsets_ms` 记录前五个请求开始时间相对于点击的有符号毫秒偏移。数组 `ends` 最多记录五项，每项包括数字 `id`、`bytes`、`matched`、可选状态码 `status`、传输方式 `transport`（`fetch` 或 `xhr`）、结束原因 `reason`（`load`、`abort`、`error`、`timeout`）和可选跳过原因 `skip`（`urlMismatch` 或 `nonTextResponseType`）。不保留自定义字段、请求地址、正文或异常文本。
 - **终态唯一性**：`ext:chat_ready`、`ext:chat_progress` 和 `ext:network_stats` 均为非终态。准备失败可以直接返回 `ext:stream_error` 或 `ext:request_cancelled`；流式增量最终以 `ext:stream_done`、`ext:stream_error` 或 `ext:request_cancelled` 之一收尾。续聊成功必须报告与准备时相同的精确 URL。
 - **网页额度**：扩展只观察可见的输入卡片额度条，以 `quota: { reached: boolean, resetAt?: number }` 上报，不传页面文案。`resetAt` 是可确认的本地重置时刻（Unix 毫秒）。正常回复仍按原终态成功完成并保存检查点；观察到额满时可在终态同帧携带 `quota`，网关先记录后结束本轮，不取消在途回复。切离页面、普通加载、断连或重置时刻已过均不解封；仅在受管浏览器中的可用输入区确认额度条消失并上报 `access: "ready"` 和 `quota.reached: false` 时恢复。`gw:prepare_chat` 到达时，后台在导航或刷新前向当前内容脚本实时查询一次额度；目标页已是当前页时不刷新，导航后在确认页面就绪后再等约 2 秒复查一次（上一轮结束 5 秒内的请求同样复查）；查到额满就直接返回 `429 rate_limit_exceeded`，不进入派发。
@@ -257,7 +258,7 @@ PRAGMA busy_timeout = 5000;
 | **G→E `gw:ping` / E→G `ext:pong`** | `nonce: number` |
 | **G→E `gw:prepare_chat`** | `requestId: string`, `conversationUrl?: string`（可省略或为已匹配的精确会话 URL） |
 | **E→G `ext:chat_ready`** | `requestId: string`, `conversationUrl: string`（确认的精确会话 URL 或 `https://gemini.google.com/app`） |
-| **G→E `gw:chat_request`** | `requestId: string`, `model: string`, `reasoningEffort: string`, `prompt: string`, `attachments?: { filename, mime_type, base64 }[]`, `conversationUrl: string`（同准备确认） |
+| **G→E `gw:chat_request`** | `requestId: string`, `model: string`, `reasoningEffort: string`, `stream: boolean`（为 false 时也必须传递）, `prompt: string`, `attachments?: { filename, mime_type, base64 }[]`, `conversationUrl: string`（同准备确认） |
 | **E→G `ext:chat_progress`** | `requestId: string`、`stage: string`（见执行进度）、`visibility: "visible" \| "hidden"`、`focused: boolean` |
 | **E→G `ext:network_stats`** | `requestId: string`、`network: object`（见网络诊断） |
 | **G→E `gw:abort_request`** | `requestId: string`（取消准备或执行） |
@@ -318,7 +319,7 @@ PRAGMA busy_timeout = 5000;
 | **409** | `invalid_request_error` | `gemini_conversation_busy`（显式单会话锁占用中） |
 | **413** | `invalid_request_error` | `request_too_large`、`attachments_too_large` |
 | **429** | `rate_limit_error` | `bridge_busy`（本地并发/队列已满）；`rate_limit_exceeded`（Gemini 上游限流，或检测到网页输入卡片额度已满而未提交，附 `Retry-After`） |
-| **502** | `server_error` | `invalid_tool_call`、`tool_call_required`、`gemini_rpc_error`、`gemini_network_ambiguous` |
+| **502** | `server_error` | `invalid_tool_call`、`tool_call_required`、`gemini_rpc_error`、`gemini_network_ambiguous`、`gemini_network_reply_inconsistent` |
 | **503** | `server_error` | `extension_unavailable`、`extension_disconnected`、`gemini_tab_unavailable`、`gemini_ui_unavailable`、`gemini_attachment_upload_failed` |
 | **504** | `server_error` | `bridge_queue_timeout`、`gemini_reply_timeout`、`gemini_reply_unavailable` |
 

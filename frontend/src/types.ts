@@ -81,6 +81,10 @@ export interface NetworkStats {
   texts?: number;
   deltas?: number;
   output_bytes?: number;
+  rewrites?: number;
+  emitted_rewrite?: boolean;
+  last_rewrite_start?: number;
+  last_rewrite_length?: number;
   gateway_deltas?: number;
   gateway_bytes?: number;
   saw_stop?: boolean;

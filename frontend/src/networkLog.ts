@@ -17,6 +17,7 @@ function endSummary(end: NetworkEnd) {
 // Counts describe different boundaries. A metadata token without a text field
 // is common and does not by itself imply a decoding error.
 function diagnosticNote(n: NetworkStats, entry: LogEntry) {
+  if (n.emitted_rewrite) return "Gemini 改写了已发送的文本，扩展已停止输出，未自动重发。";
   if (n.requests === undefined) return "尚未收到扩展的网络统计，仅显示网关接收量。";
   if (entry.event === "gateway.chat_dispatched") return "正在采集，以下为最近一次上报的统计。";
   if (entry.details.outcome === "success") return "";
@@ -90,6 +91,12 @@ export function networkReport(entry: LogEntry) {
     add("texts", "有效快照", "个");
   }
   group("回复输出");
+  add("rewrites", "快照改写", "次");
+  if (n.emitted_rewrite !== undefined) {
+    rows.push({ key: "emitted_rewrite", label: "改写已发送部分", value: n.emitted_rewrite ? "是" : "否" });
+  }
+  add("last_rewrite_start", "最近改写偏移", "UTF-16 单元");
+  add("last_rewrite_length", "被替换原文长度", "UTF-16 单元");
   add("deltas", "扩展发送片段", "个");
   add("output_bytes", "扩展发送量", "字节");
   add("gateway_deltas", "网关接收片段", "个");

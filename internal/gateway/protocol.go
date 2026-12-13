@@ -32,6 +32,7 @@ type chatTask struct {
 	RequestID       string       `json:"requestId"`
 	Model           string       `json:"model"`
 	ReasoningEffort string       `json:"reasoningEffort"`
+	Stream          bool         `json:"stream"`
 	Prompt          string       `json:"prompt"`
 	Attachments     []attachment `json:"attachments,omitempty"`
 	ConversationURL string       `json:"conversationUrl"`

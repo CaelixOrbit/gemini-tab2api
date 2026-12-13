@@ -82,7 +82,7 @@ func (s *Server) runChat(ctx context.Context, w http.ResponseWriter, req *chatRe
 		return
 	}
 	payload, _ := json.Marshal(chatTask{
-		Type: "gw:chat_request", RequestID: run.id, Model: model, ReasoningEffort: effort,
+		Type: "gw:chat_request", RequestID: run.id, Model: model, ReasoningEffort: effort, Stream: req.Stream,
 		Prompt: prepared.text, Attachments: prepared.attachments, ConversationURL: confirmedURL,
 	})
 	if len(payload) > maxChatBytes {

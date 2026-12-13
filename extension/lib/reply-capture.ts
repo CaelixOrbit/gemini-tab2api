@@ -2,7 +2,7 @@ import type { Browser } from 'wxt/browser';
 import * as dom from './gemini-dom';
 import { NetworkDiagnostic } from './network-stats';
 import { isReplyText } from './process-session';
-import { ReplyBuffer } from './reply-buffer';
+import { ReplyBuffer, ReplyInconsistentError } from './reply-buffer';
 import { isSuccess, NET_SOURCE, type EndReason, type NetMessage, type RunChat, type Transport } from './protocol';
 
 type Port = Browser.runtime.Port;
@@ -12,6 +12,7 @@ export type Run = {
   port: Port;
   controller: AbortController;
   reply: ReplyBuffer;
+  inconsistency?: ReplyInconsistentError;
   network: NetworkDiagnostic;
   submittedAt?: number;
   snapshotAt?: number;
@@ -43,7 +44,7 @@ export type Run = {
 export function createRun(message: RunChat, connection: Port): Run {
   return {
     requestId: message.requestId, port: connection, controller: new AbortController(),
-    network: new NetworkDiagnostic(), reply: new ReplyBuffer(), lastNetworkId: 0, candidates: new Map(), pending: new Map(),
+    network: new NetworkDiagnostic(), reply: new ReplyBuffer(message.stream ?? true), lastNetworkId: 0, candidates: new Map(), pending: new Map(),
     slowAbort: message.env === 'dev',
     stats: {
       requests: 0, early: 0, accepted: 0, snapshots: 0, texts: 0, sent: 0,
@@ -88,6 +89,11 @@ export function observeReplies(
         !Number.isSafeInteger(data.id) || data.id <= 0 || (data.transport !== 'fetch' && data.transport !== 'xhr')) return;
     run.network.observe(data, run.submittedAt !== undefined);
     if (data.phase === 'stats') return;
+    // A rewrite of emitted text is terminal. Later frames can only add diagnostics.
+    if (run.inconsistency) {
+      if (data.phase === 'snapshot') run.stats.droppedSnapshots++;
+      return;
+    }
     if (run.submittedAt === undefined) {
       if (data.phase === 'request') {
         run.stats.pending++;
@@ -126,7 +132,16 @@ export function observeReplies(
         run.capture = capture;
         run.failure = undefined;
         const previous = run.reply.text;
-        delta(run, run.reply.push(data.text));
+        let chunk: string;
+        try {
+          chunk = run.reply.push(data.text);
+        } catch (error) {
+          if (!(error instanceof ReplyInconsistentError)) throw error;
+          // The window message callback cannot throw into the chat promise.
+          run.inconsistency = error;
+          return;
+        }
+        delta(run, chunk);
         if (run.reply.text !== previous) run.snapshotAt = performance.now();
       } else run.stats.rejectedTexts++;
     } else if (data.phase === 'end') {
