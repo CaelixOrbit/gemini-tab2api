@@ -8,15 +8,6 @@ import (
 	"syscall"
 )
 
-func browserOnPath(names ...string) string {
-	for _, name := range names {
-		if path, err := exec.LookPath(name); err == nil {
-			return path
-		}
-	}
-	return ""
-}
-
 func (b *ManagedBrowser) start(args []string) error {
 	cmd := exec.Command(b.Path, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

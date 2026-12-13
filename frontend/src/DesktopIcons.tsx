@@ -34,36 +34,15 @@ export function BrandLogo() {
   return <img className="brand-logo" src={brandLogo} alt="" width={24} height={24} draggable={false} />;
 }
 
-export function BrowserLogo({ browser }: { browser: "" | "edge" | "chrome" }) {
-  if (browser === "chrome") {
-    return (
-      <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none">
-        <circle cx="12" cy="12" r="10" fill="#4285F4" />
-        <path d="M12 2C16.07 2 19.57 4.43 21.13 7.92H12C9.79 7.92 8 9.71 8 11.92C8 12.66 8.2 13.35 8.55 13.94L4.23 6.46C6.02 3.77 8.82 2 12 2Z" fill="#EA4335" />
-        <path d="M2 12C2 9.93 2.63 8.01 3.71 6.41L8.14 14.08C8.84 15.23 10.1 16 11.55 16H12L7.7 21.04C4.35 19.44 2 16 2 12Z" fill="#34A853" />
-        <path d="M12 22C10.45 22 8.99 21.65 7.68 21.02L12.04 15.96C14.23 15.94 16 14.16 16 11.96C10.42 15.13 9.08 13.86 8.42L21.13 7.92C21.69 9.16 22 10.54 22 12C22 17.52 17.52 22 12 22Z" fill="#FBBC05" />
-        <circle cx="12" cy="12" r="4.2" fill="white" />
-        <circle cx="12" cy="12" r="3.2" fill="#4285F4" />
-      </svg>
-    );
-  }
-  if (browser === "edge") {
-    return (
-      <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none">
-        <defs>
-          <linearGradient id="edge-base" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stopColor="#0C59A4" />
-            <stop offset="1" stopColor="#114A8B" />
-          </linearGradient>
-          <linearGradient id="edge-wave" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stopColor="#35C1F1" />
-            <stop offset="1" stopColor="#1B9DE2" />
-          </linearGradient>
-        </defs>
-        <circle cx="12" cy="12" r="9.5" fill="url(#edge-base)" />
-        <path d="M21 12.5C21 7.25 16.97 3 12 3C7.03 3 3 7.25 3 12.5C3 14.9 3.85 17.08 5.25 18.75C4.8 16.5 5.6 13.6 8.2 12.2C10.5 11 13.2 11.3 14.5 12.4C15.1 12.9 15.5 13.6 15.5 14.4C15.5 15.6 14.5 16.4 13.4 16.4C11.9 16.4 10.9 15.2 10.9 13.8C10.9 13.5 10.95 13.2 11.05 12.9C9.5 13.5 8.6 15.1 8.8 16.9C9.1 19.3 11.2 21 13.8 21C17.9 21 21 17.2 21 12.5Z" fill="url(#edge-wave)" />
-      </svg>
-    );
-  }
-  return <Icon name="window" size={18} />;
+export function ChromiumLogo() {
+  return (
+    <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none">
+      <circle cx="12" cy="12" r="10" fill="#2D5EAE" />
+      <path d="M12 2C16.07 2 19.57 4.43 21.13 7.92H12C9.79 7.92 8 9.71 8 11.92C8 12.66 8.2 13.35 8.55 13.94L4.23 6.46C6.02 3.77 8.82 2 12 2Z" fill="#4583DA" />
+      <path d="M2 12C2 9.93 2.63 8.01 3.71 6.41L8.14 14.08C8.84 15.23 10.1 16 11.55 16H12L7.7 21.04C4.35 19.44 2 16 2 12Z" fill="#2D5EAE" />
+      <path d="M12 22C10.45 22 8.99 21.65 7.68 21.02L12.04 15.96C14.23 15.94 16 14.16 16 11.96C10.42 15.13 9.08 13.86 8.42L21.13 7.92C21.69 9.16 22 10.54 22 12C22 17.52 17.52 22 12 22Z" fill="#8AB4F8" />
+      <circle cx="12" cy="12" r="4.2" fill="white" />
+      <circle cx="12" cy="12" r="3.2" fill="#2D5EAE" />
+    </svg>
+  );
 }

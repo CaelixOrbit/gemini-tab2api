@@ -4,61 +4,14 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
-	"strings"
+	"runtime"
 	"sync"
 )
 
 const GeminiAppURL = "https://gemini.google.com/app"
 
-type BrowserKind string
-
-const (
-	BrowserChrome BrowserKind = "chrome"
-	BrowserEdge   BrowserKind = "edge"
-)
-
-type BrowserExecutable struct {
-	Kind BrowserKind
-	Path string
-}
-
-func DetectBrowser(preference, customPath string) (BrowserExecutable, error) {
-	if customPath != "" {
-		path, err := filepath.Abs(customPath)
-		if err != nil {
-			return BrowserExecutable{}, err
-		}
-		if !isBrowserFile(path) {
-			return BrowserExecutable{}, fmt.Errorf("browser executable not found: %s", path)
-		}
-		name := strings.ToLower(filepath.Base(path))
-		kind := BrowserChrome
-		switch {
-		case strings.Contains(name, "msedge"), strings.HasPrefix(name, "microsoft-edge"):
-			kind = BrowserEdge
-		case strings.Contains(name, "chrome"):
-		case preference == string(BrowserEdge):
-			kind = BrowserEdge
-		}
-		return BrowserExecutable{Kind: kind, Path: path}, nil
-	}
-
-	kinds := []BrowserKind{BrowserEdge, BrowserChrome}
-	switch preference {
-	case "", "auto":
-	case string(BrowserChrome), string(BrowserEdge):
-		kinds = []BrowserKind{BrowserKind(preference)}
-	default:
-		return BrowserExecutable{}, fmt.Errorf("unsupported browser preference %q", preference)
-	}
-	for _, kind := range kinds {
-		if path := findBrowser(kind); path != "" {
-			return BrowserExecutable{Kind: kind, Path: path}, nil
-		}
-	}
-	return BrowserExecutable{}, fmt.Errorf("browser not found for preference %q", preference)
-}
+const BrowserChromium = "chromium"
+const ChromiumSystem = runtime.GOOS == "linux" && runtime.GOARCH == "arm64"
 
 func isBrowserFile(path string) bool {
 	info, err := os.Stat(path)
@@ -66,7 +19,6 @@ func isBrowserFile(path string) bool {
 }
 
 type ManagedBrowser struct {
-	Kind       BrowserKind
 	Path       string
 	ProfileDir string
 	PID        int
@@ -78,7 +30,7 @@ type ManagedBrowser struct {
 	offscreen browserWindows
 }
 
-func LaunchBrowser(ctx context.Context, browser BrowserExecutable, profileDir, startURL string) (*ManagedBrowser, error) {
+func LaunchBrowser(ctx context.Context, browser, profileDir, extensionDir, startURL string) (*ManagedBrowser, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -95,16 +47,19 @@ func LaunchBrowser(ctx context.Context, browser BrowserExecutable, profileDir, s
 		"--disable-backgrounding-occluded-windows",
 		"--disable-renderer-backgrounding",
 		"--disable-background-timer-throttling",
+		"--disable-sync",
+		"--hide-crash-restore-bubble",
+		"--disable-extensions-except=" + extensionDir,
+		"--load-extension=" + extensionDir,
 		startURL,
 	}
 	b := &ManagedBrowser{
-		Kind:       browser.Kind,
-		Path:       browser.Path,
+		Path:       browser,
 		ProfileDir: profileDir,
 		done:       make(chan struct{}),
 	}
 	if err := b.start(args); err != nil {
-		return nil, fmt.Errorf("start %s: %w", b.Kind, err)
+		return nil, fmt.Errorf("start Chromium: %w", err)
 	}
 	return b, nil
 }

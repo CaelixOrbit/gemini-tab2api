@@ -36,27 +36,21 @@ func main() {
 	if !productionBuild {
 		flag.BoolVar(&dev, "dev", false, "use the isolated development environment")
 	}
-	browser := flag.String("browser", "", "browser to use (auto, edge or chrome; default is from config)")
 	version := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 	if *version {
 		fmt.Println(updater.Version)
 		return
 	}
-	switch *browser {
-	case "", "auto", "edge", "chrome":
-	default:
-		log.Fatalf("invalid --browser %q: expected auto, edge or chrome", *browser)
-	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := runApp(ctx, dev, *browser); err != nil {
+	if err := runApp(ctx, dev); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, dev bool, browserOverride string, session *desktop.Session) error {
+func run(ctx context.Context, dev bool, session *desktop.Session) error {
 	e, err := env.Resolve(dev)
 	if err != nil {
 		return err
@@ -79,23 +73,29 @@ func run(ctx context.Context, dev bool, browserOverride string, session *desktop
 	if err != nil {
 		return fmt.Errorf("load configuration: %w", err)
 	}
-	if browserOverride != "" {
-		cfg.Browser = browserOverride
+	browser, err := session.EnsureChromium(ctx, e.DataDir)
+	if errors.Is(err, context.Canceled) {
+		return nil
 	}
-	session.BrowserConfigured(cfg.Browser)
-	browser, err := platform.DetectBrowser(cfg.Browser, cfg.BrowserPath)
 	if err != nil {
 		return err
 	}
-	if browserOverride != "" && browserOverride != "auto" && string(browser.Kind) != browserOverride {
-		return fmt.Errorf("--browser %s conflicts with browser_path for %s", browserOverride, browser.Kind)
+	// Snap Chromium cannot read the default hidden XDG data directory.
+	if platform.ChromiumSystem && browser == "/snap/bin/chromium" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		shared := filepath.Join(home, "snap", "chromium", "common", env.AppDirName, e.Mode)
+		e.ExtensionDir = filepath.Join(shared, "extension")
+		e.ProfilesDir = filepath.Join(shared, "profiles")
 	}
 	db, err := storage.OpenDB(e.DBPath)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	kind := string(browser.Kind)
+	const kind = platform.BrowserChromium
 	instanceID, profileID, err := db.EnsureIdentity(kind)
 	if err != nil {
 		return fmt.Errorf("load browser identity: %w", err)
@@ -154,7 +154,7 @@ func run(ctx context.Context, dev bool, browserOverride string, session *desktop
 		return fmt.Errorf("unpack extension: %w", err)
 	}
 	session.GatewayStarted(server, "http://"+addr.String()+"/v1", cfg.APIKey, e.ExtensionDir)
-	managed, err := platform.LaunchBrowser(ctx, browser, e.ProfileDir(kind), platform.GeminiAppURL)
+	managed, err := platform.LaunchBrowser(ctx, browser, e.ProfileDir(kind), e.ExtensionDir, platform.GeminiAppURL)
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}

@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"context"
 	"errors"
 	"sync"
 
@@ -15,7 +16,10 @@ type Status struct {
 	Version               string `json:"version"`
 	Address               string `json:"address"`
 	Browser               string `json:"browser"`
-	BrowserPreference     string `json:"browserPreference"`
+	ChromiumSystem        bool   `json:"chromiumSystem"`
+	ChromiumInstall       string `json:"chromiumInstall"`
+	ChromiumProgress      int    `json:"chromiumProgress"`
+	ChromiumError         string `json:"chromiumError"`
 	BrowserVisible        bool   `json:"browserVisible"`
 	BrowserAvailable      bool   `json:"browserAvailable"`
 	BrowserWindowControls bool   `json:"browserWindowControls"`
@@ -32,6 +36,7 @@ type Session struct {
 	browser          *platform.ManagedBrowser
 	apiKey           string
 	visibilityChosen bool
+	installRequest   chan struct{}
 }
 
 func NewSession(mode, version string, browserWindowControls, closeToTray bool) *Session {
@@ -39,19 +44,56 @@ func NewSession(mode, version string, browserWindowControls, closeToTray bool) *
 		State:                 "starting",
 		Mode:                  mode,
 		Version:               version,
-		BrowserPreference:     "auto",
+		ChromiumSystem:        platform.ChromiumSystem,
 		BrowserWindowControls: browserWindowControls,
 		CloseToTray:           closeToTray,
 	}}
 }
 
-func (s *Session) BrowserConfigured(preference string) {
-	if preference != string(platform.BrowserEdge) && preference != string(platform.BrowserChrome) {
-		preference = "auto"
+// EnsureChromium pauses startup until the user requests installation.
+func (s *Session) EnsureChromium(ctx context.Context, dataDir string) (string, error) {
+	path, err := platform.ChromiumPath(dataDir)
+	if err != nil || path != "" {
+		return path, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.status.BrowserPreference = preference
+
+	for {
+		request := make(chan struct{})
+		s.mu.Lock()
+		s.installRequest = request
+		s.status.ChromiumInstall = "required"
+		if err != nil {
+			s.status.ChromiumInstall = "failed"
+			s.status.ChromiumError = err.Error()
+		}
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-request:
+		}
+
+		err = platform.InstallChromium(ctx, dataDir, func(percent int) {
+			s.mu.Lock()
+			s.status.ChromiumProgress = percent
+			s.mu.Unlock()
+		})
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if err == nil {
+			path, err = platform.ChromiumPath(dataDir)
+			if err == nil && path == "" {
+				err = errors.New("未找到 Chromium，请检查安装结果后重试")
+			}
+		}
+		if err == nil {
+			s.mu.Lock()
+			s.status.ChromiumInstall = ""
+			s.mu.Unlock()
+			return path, nil
+		}
+	}
 }
 
 func (s *Session) GatewayStarted(server *gateway.Server, address, apiKey, extensionPath string) {
@@ -67,7 +109,7 @@ func (s *Session) BrowserStarted(browser *platform.ManagedBrowser) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.browser = browser
-	s.status.Browser = string(browser.Kind)
+	s.status.Browser = platform.BrowserChromium
 	s.status.BrowserVisible = s.status.BrowserWindowControls
 	s.status.BrowserAvailable = true
 }
@@ -87,6 +129,8 @@ func (s *Session) BrowserReady(hidden bool) {
 func (s *Session) Finish(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.installRequest = nil
+	s.status.ChromiumInstall = ""
 	s.server = nil
 	s.browser = nil
 	s.apiKey = ""
@@ -141,6 +185,20 @@ func (s *Service) Status() Status {
 		status.State = "waiting_for_gemini"
 	}
 	return status
+}
+
+func (s *Service) InstallChromium() {
+	session := s.session
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.installRequest == nil {
+		return
+	}
+	session.status.ChromiumInstall = "installing"
+	session.status.ChromiumProgress = 0
+	session.status.ChromiumError = ""
+	close(session.installRequest)
+	session.installRequest = nil
 }
 
 func (s *Service) SetBrowserVisible(visible bool) error {

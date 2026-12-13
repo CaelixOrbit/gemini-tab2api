@@ -16,6 +16,8 @@ var (
 	user32                       = windows.NewLazySystemDLL("user32.dll")
 	procEnumWindows              = user32.NewProc("EnumWindows")
 	procGetWindowThreadProcessId = user32.NewProc("GetWindowThreadProcessId")
+	procGetWindow                = user32.NewProc("GetWindow")
+	procGetClassNameW            = user32.NewProc("GetClassNameW")
 	procIsWindowVisible          = user32.NewProc("IsWindowVisible")
 	procIsIconic                 = user32.NewProc("IsIconic")
 	procGetWindowLongPtrW        = user32.NewProc("GetWindowLongPtrW")
@@ -31,11 +33,15 @@ var (
 )
 
 var (
+	gwlStyle    = int32(-16)
 	gwlExStyle  = int32(-20)
 	offscreenAt = int32(-32000)
 )
 
 const (
+	gwOwner         = 4
+	wsCaption       = 0x00C00000
+	wsThickFrame    = 0x00040000
 	wsExToolWindow  = 0x00000080
 	wsExAppWindow   = 0x00040000
 	swpNoSize       = 0x0001
@@ -83,6 +89,23 @@ func windowProcess(hwnd windows.HWND) uint32 {
 func windowVisible(hwnd windows.HWND) bool {
 	ok, _, _ := procIsWindowVisible.Call(uintptr(hwnd))
 	return ok != 0
+}
+
+// Chromium menus and address-bar popups can share the browser's window class.
+// Test the normal frame style, since moveOffscreen changes the extended style.
+func isBrowserFrame(hwnd windows.HWND) bool {
+	owner, _, _ := procGetWindow.Call(uintptr(hwnd), gwOwner)
+	if owner != 0 {
+		return false
+	}
+	style, _, _ := procGetWindowLongPtrW.Call(uintptr(hwnd), uintptr(uint32(gwlStyle)))
+	const frame = wsCaption | wsThickFrame
+	if style&frame != frame {
+		return false
+	}
+	var class [64]uint16
+	n, _, _ := procGetClassNameW.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&class[0])), uintptr(len(class)))
+	return windows.UTF16ToString(class[:n]) == "Chrome_WidgetWin_1"
 }
 
 func moveOffscreen(hwnd windows.HWND) {
@@ -238,7 +261,7 @@ func (h *windowHelper) mainWindows() []windows.HWND {
 	}
 	if len(result) == 0 {
 		for _, hwnd := range topLevelWindows() {
-			if windowProcess(hwnd) == h.pid && windowVisible(hwnd) {
+			if windowProcess(hwnd) == h.pid && windowVisible(hwnd) && isBrowserFrame(hwnd) {
 				h.main[hwnd] = true
 				result = append(result, hwnd)
 			}
@@ -275,7 +298,7 @@ func (h *windowHelper) sweep(taskbar *taskbarList) {
 		if !owned[windowProcess(hwnd)] || !windowVisible(hwnd) {
 			continue
 		}
-		if h.main[hwnd] && !h.mainHidden {
+		if !h.mainHidden && (h.main[hwnd] || !isBrowserFrame(hwnd)) {
 			continue
 		}
 		moveOffscreen(hwnd)

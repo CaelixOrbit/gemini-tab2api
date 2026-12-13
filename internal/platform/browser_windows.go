@@ -4,75 +4,12 @@ package platform
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
-	"golang.org/x/sys/windows/registry"
 )
-
-func findBrowser(kind BrowserKind) string {
-	exe, vendor, product := "chrome.exe", "Google", "Chrome"
-	if kind == BrowserEdge {
-		exe, vendor, product = "msedge.exe", "Microsoft", "Edge"
-	}
-	local := os.Getenv("LOCALAPPDATA")
-	if local == "" {
-		if home, err := os.UserHomeDir(); err == nil {
-			local = filepath.Join(home, "AppData", "Local")
-		}
-	}
-	roots := []string{
-		os.Getenv("ProgramW6432"),
-		envOr("ProgramFiles", `C:\Program Files`),
-		envOr("ProgramFiles(x86)", `C:\Program Files (x86)`),
-		local,
-	}
-	for _, root := range roots {
-		if root != "" {
-			path := filepath.Join(root, vendor, product, "Application", exe)
-			if isBrowserFile(path) {
-				return path
-			}
-		}
-	}
-
-	keyPath := `Software\Microsoft\Windows\CurrentVersion\App Paths\` + exe
-	for _, entry := range []struct {
-		root registry.Key
-		view uint32
-	}{
-		{registry.CURRENT_USER, 0},
-		{registry.LOCAL_MACHINE, registry.WOW64_64KEY},
-		{registry.LOCAL_MACHINE, registry.WOW64_32KEY},
-	} {
-		key, err := registry.OpenKey(entry.root, keyPath, registry.QUERY_VALUE|entry.view)
-		if err != nil {
-			continue
-		}
-		path, _, err := key.GetStringValue("")
-		key.Close()
-		if err != nil {
-			continue
-		}
-		path, err = registry.ExpandString(strings.Trim(strings.TrimSpace(path), `"`))
-		if err == nil && isBrowserFile(path) {
-			return path
-		}
-	}
-	return ""
-}
-
-func envOr(name, fallback string) string {
-	if value := os.Getenv(name); value != "" {
-		return value
-	}
-	return fallback
-}
 
 type browserProcess struct {
 	mu  sync.Mutex

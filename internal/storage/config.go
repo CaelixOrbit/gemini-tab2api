@@ -17,8 +17,6 @@ type Config struct {
 	ListenHost              string `json:"listen_host"`
 	Port                    int    `json:"port"`
 	APIKey                  string `json:"api_key"`
-	Browser                 string `json:"browser"`
-	BrowserPath             string `json:"browser_path"`
 	BrowserMode             string `json:"browser_mode"`
 	StartOnLogin            bool   `json:"start_on_login"`
 	MaxConcurrency          int    `json:"max_concurrency"`
@@ -38,7 +36,6 @@ func LoadOrCreateConfig(e env.Env) (Config, error) {
 		SchemaVersion:           1,
 		ListenHost:              "127.0.0.1",
 		Port:                    e.DefaultPort,
-		Browser:                 "auto",
 		BrowserMode:             "hidden",
 		MaxConcurrency:          6,
 		MaxQueued:               6,

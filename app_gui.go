@@ -62,6 +62,9 @@ type trayPresentation struct {
 
 var trayPresentations = map[string]trayPresentation{
 	"starting":                  {trayBadgeDefault, "正在启动"},
+	"chromium_required":         {trayBadgeWarning, "等待安装 Chromium"},
+	"chromium_installing":       {trayBadgeDefault, "正在安装 Chromium"},
+	"chromium_failed":           {trayBadgeError, "Chromium 安装失败"},
 	"extension_disconnected":    {trayBadgeWarning, "扩展未连接"},
 	"extension_update_required": {trayBadgeWarning, "扩展需要重载"},
 	"browser_stopped":           {trayBadgeWarning, "受管浏览器已关闭"},
@@ -73,7 +76,7 @@ var trayPresentations = map[string]trayPresentation{
 	"error":                     {trayBadgeError, "网关启动失败"},
 }
 
-func runApp(ctx context.Context, dev bool, browserOverride string) error {
+func runApp(ctx context.Context, dev bool) error {
 	assets, err := fs.Sub(desktopAssets, "frontend/dist")
 	if err != nil {
 		return err
@@ -110,7 +113,7 @@ func runApp(ctx context.Context, dev bool, browserOverride string) error {
 		startGateway.Do(func() {
 			go func() {
 				defer close(gatewayDone)
-				session.Finish(run(ctx, dev, browserOverride, session))
+				session.Finish(run(ctx, dev, session))
 			}()
 		})
 		go func() {
@@ -212,7 +215,11 @@ func watchTrayStatus(ctx, appCtx context.Context, tray *application.SystemTray, 
 		case <-ticker.C:
 		}
 
-		next := service.Status().State
+		status := service.Status()
+		next := status.State
+		if status.ChromiumInstall != "" {
+			next = "chromium_" + status.ChromiumInstall
+		}
 		if next == state {
 			continue
 		}
