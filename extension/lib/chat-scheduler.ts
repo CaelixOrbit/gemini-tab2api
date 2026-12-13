@@ -16,6 +16,7 @@ type Chat = {
   cancelling?: boolean;
   recycling?: boolean;
   timedOut?: boolean;
+  restricted?: boolean;
   submitted?: boolean;
   target?: string;
   timer?: ReturnType<typeof setTimeout>;
@@ -27,6 +28,17 @@ const RECYCLE_GRACE = 1_000;
 const RUN_TIMEOUT = 330_000;
 const DEFAULT_MAX_CONCURRENCY = 6;
 const DEFAULT_MAX_WARM_TABS = 8;
+
+function isRestriction(url?: string) {
+  if (!url) return false;
+  try {
+    const page = new URL(url);
+    return page.origin === 'https://myaccount.google.com' && !page.username && !page.password &&
+      /^\/restrictions\/[^/]+(?:\/|$)/.test(page.pathname);
+  } catch {
+    return false;
+  }
+}
 
 function accessError(requestId: string, access: Access): StreamError {
   const type = 'ext:stream_error';
@@ -60,6 +72,42 @@ export function createChatScheduler() {
   let maintenanceTimer: ReturnType<typeof setTimeout> | undefined;
   let maintaining = false;
   let retryWarmAt = 0;
+  const restricted = new Set<number>();
+
+  function observeAccess(id: number, url?: string) {
+    if (!url) return;
+    if (isRestriction(url)) {
+      if (restricted.has(id)) return;
+      restricted.add(id);
+      if (restricted.size !== 1) return;
+      publishStatus();
+      for (const chat of chats.values()) {
+        if (chat.cancelling) continue;
+        // Notify the gateway immediately, but keep the lease until cancellation settles.
+        chat.restricted = true;
+        transmit(chat.connection, accessError(chat.requestId, 'restricted'));
+        abort(chat.requestId);
+      }
+    } else if (restricted.delete(id)) {
+      publishStatus();
+      maintain();
+    }
+  }
+
+  // Reconstruct on service-worker start without persisting account state.
+  const initialScan = browser.tabs.query({}).catch(() => []).then(tabs => {
+    for (const tab of tabs) {
+      if (tab.id !== undefined && isRestriction(tab.url)) observeAccess(tab.id, tab.url);
+    }
+  });
+
+  browser.tabs.onUpdated.addListener((id, change, tab) => {
+    if (isRestriction(tab.pendingUrl)) observeAccess(id, tab.pendingUrl);
+    else observeAccess(id, change.url ?? (change.status === 'complete' ? tab.url : undefined));
+  });
+  browser.tabs.onCreated.addListener(tab => {
+    if (tab.id !== undefined) observeAccess(tab.id, tab.url);
+  });
 
   function maintain() {
     if (!connection || maintenanceTimer !== undefined) return;
@@ -77,6 +125,7 @@ export function createChatScheduler() {
   async function balance(current: Connection) {
     const allowed = () => current === connection && current.acknowledged && current.socket.readyState === WebSocket.OPEN &&
       !chats.size && !quota?.reached && poolAccess() === 'ready';
+    await initialScan;
     if (!allowed()) return;
     await pool.trimIdle(minWarmTabs, idleTabTimeoutMs, allowed);
     if (!allowed() || Date.now() < retryWarmAt || pool.idle.length >= minWarmTabs || pool.size >= maxWarmTabs) return;
@@ -120,6 +169,7 @@ export function createChatScheduler() {
   }
 
   function poolAccess(): Access {
+    if (restricted.size) return 'restricted';
     let access: Access = 'unknown';
     for (const tab of pool.all) {
       const ready = tab.ready;
@@ -172,7 +222,7 @@ export function createChatScheduler() {
   }
 
   function fail(chat: Chat, error: StreamError): void {
-    if (!discard(chat)) return;
+    if (!discard(chat) || chat.restricted) return;
     transmit(chat.connection, error);
   }
 
@@ -183,11 +233,23 @@ export function createChatScheduler() {
     });
   }
 
+  async function pageDisconnected(chat: Chat, tabId: number) {
+    // A redirect can tear down the Gemini port before tabs.onUpdated runs.
+    const tab = await browser.tabs.get(tabId).catch(() => undefined);
+    if (chats.get(chat.requestId) !== chat) return;
+    if (tab && (isRestriction(tab.pendingUrl) || isRestriction(tab.url))) {
+      observeAccess(tabId, isRestriction(tab.pendingUrl) ? tab.pendingUrl : tab.url);
+    }
+    if (chat.cancelling) cancelled(chat, 'failed');
+    else failClosedTab(chat);
+  }
+
   async function prepare(current: Connection, request: Prepare): Promise<void> {
     const { requestId } = request;
+    await initialScan;
     if (connection !== current || chats.has(requestId)) return;
     const access = poolAccess();
-    if (access === 'login_required') {
+    if (access === 'restricted' || access === 'login_required') {
       transmit(current, accessError(requestId, access));
       return;
     }
@@ -289,7 +351,7 @@ export function createChatScheduler() {
   }
 
   function cancelled(chat: Chat, recycle?: 'closed' | 'failed') {
-    if (!discard(chat)) return;
+    if (!discard(chat) || chat.restricted) return;
     const requestId = chat.requestId;
     if (chat.timedOut) {
       transmit(chat.connection, {
@@ -357,10 +419,7 @@ export function createChatScheduler() {
       const chat = tab.lease ? chats.get(tab.lease) : undefined;
       if (chat?.port === port && chat.cancelling && tab.port === port) pool.quarantine(tab);
       pool.disconnect(tab, port);
-      if (chat?.port === port && !chat.recycling) {
-        if (chat.cancelling) cancelled(chat, 'failed');
-        else failClosedTab(chat);
-      }
+      if (chat?.port === port && !chat.recycling) void pageDisconnected(chat, tabId);
       void publishStatus();
     });
     port.onMessage.addListener((message: FromTab) => {
@@ -410,6 +469,7 @@ export function createChatScheduler() {
     });
   });
   browser.tabs.onRemoved.addListener((tabId) => {
+    restricted.delete(tabId);
     const tab = pool.closed(tabId);
     const chat = tab?.lease ? chats.get(tab.lease) : undefined;
     if (chat && chat.tab === tab) {

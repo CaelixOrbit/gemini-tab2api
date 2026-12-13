@@ -203,6 +203,10 @@ func (s *Server) quotaError() *apiError {
 
 func (s *Server) acquire(ctx context.Context, requestID string) (*extension, *chatRun, *apiError) {
 	s.mu.Lock()
+	if s.active != nil && s.active.access == "restricted" {
+		s.mu.Unlock()
+		return nil, nil, accessError("restricted")
+	}
 	if fault := s.quotaErrorLocked(); fault != nil {
 		s.mu.Unlock()
 		return nil, nil, fault
@@ -246,9 +250,12 @@ func (s *Server) acquire(ctx context.Context, requestID string) (*extension, *ch
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	i := slices.Index(ext.queue, ready)
-	if i >= 0 {
-		ext.queue = slices.Delete(ext.queue, i, i+1)
+	if i < 0 {
+		// The restriction handler drained this queue. Even a rapid recovery
+		// must not dispatch a request that was waiting at that time.
+		return nil, nil, accessError("restricted")
 	}
+	ext.queue = slices.Delete(ext.queue, i, i+1)
 	if s.active != ext {
 		return nil, nil, extensionDisconnected
 	}

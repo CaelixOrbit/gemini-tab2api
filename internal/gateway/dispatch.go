@@ -36,8 +36,29 @@ func (s *Server) updateExtensionStatus(ext *extension, msg extensionMessage) {
 		s.mu.Unlock()
 		return
 	}
+	if ext.access == "restricted" && msg.Access == "unknown" {
+		s.mu.Unlock()
+		return
+	}
 	previous := ext.access
 	ext.access, ext.models = msg.Access, msg.AvailableModels
+	if msg.Access == "restricted" {
+		// Keep this connection alive for recovery. The extension stops the
+		// corresponding page tasks; complete only unfinished gateway requests.
+		for _, ready := range ext.queue {
+			close(ready)
+		}
+		ext.queue = nil
+		fault := accessError("restricted")
+		for _, run := range ext.runs {
+			if run.finished() {
+				continue
+			}
+			run.progress.stop()
+			run.result = extensionMessage{Type: "ext:stream_error", RequestID: run.id, Code: fault.Code, Message: fault.Message, HTTPStatus: fault.status}
+			close(run.done)
+		}
+	}
 	s.updateQuotaLocked(msg.Quota, msg.Access == "ready")
 	s.mu.Unlock()
 	if previous != msg.Access {

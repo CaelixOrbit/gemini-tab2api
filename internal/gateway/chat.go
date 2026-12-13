@@ -49,6 +49,10 @@ func (s *Server) runChat(ctx context.Context, w http.ResponseWriter, req *chatRe
 		return
 	}
 	run.targetURL = route.targetURL
+	if run.finished() {
+		diagnostic.reject(w, run.prepareFailure())
+		return
+	}
 	if ctx.Err() != nil {
 		return
 	}
@@ -115,6 +119,11 @@ func (s *Server) runChat(ctx context.Context, w http.ResponseWriter, req *chatRe
 	// The extension may report progress before the WebSocket write returns.
 	progress := &chatProgress{dispatched: dispatchStart}
 	s.mu.Lock()
+	if run.finished() {
+		s.mu.Unlock()
+		diagnostic.reject(w, run.prepareFailure())
+		return
+	}
 	run.progress = progress
 	s.mu.Unlock()
 	diagnostic.progress = progress

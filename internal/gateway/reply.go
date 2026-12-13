@@ -82,6 +82,9 @@ func (s *Server) relayChat(ctx context.Context, ext *extension, run *chatRun, re
 			}
 			return newAPIError(http.StatusGatewayTimeout, "gemini_reply_timeout", "Gemini did not finish replying in time."), true
 		case delta := <-run.deltas:
+			if run.finished() && run.result.Code == "gemini_account_restricted" {
+				return accessError("restricted"), false
+			}
 			if fault, ok := reply.add(delta); !ok {
 				return fault, true
 			}
@@ -120,6 +123,9 @@ func (r *chatReply) writeContent(text string) bool {
 func (r *chatReply) complete(ctx context.Context, run *chatRun) *apiError {
 	if ctx.Err() != nil {
 		return nil
+	}
+	if run.result.Code == "gemini_account_restricted" {
+		return accessError("restricted")
 	}
 	for len(run.deltas) > 0 {
 		if fault, ok := r.add(<-run.deltas); !ok {
