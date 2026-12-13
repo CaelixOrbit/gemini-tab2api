@@ -55,6 +55,47 @@ export function createChatScheduler() {
   let maxConcurrency = DEFAULT_MAX_CONCURRENCY;
   let maxWarmTabs = DEFAULT_MAX_WARM_TABS;
   let connection: Connection | undefined;
+  let minWarmTabs = 1;
+  let idleTabTimeoutMs = 300_000;
+  let maintenanceTimer: ReturnType<typeof setTimeout> | undefined;
+  let maintaining = false;
+  let retryWarmAt = 0;
+
+  function maintain() {
+    if (!connection || maintenanceTimer !== undefined) return;
+    // Coalesce tab/port churn. Foreground requests always get first choice.
+    maintenanceTimer = setTimeout(() => {
+      maintenanceTimer = undefined;
+      if (maintaining || !connection) return;
+      maintaining = true;
+      void balance(connection).catch(() => {
+        retryWarmAt = Date.now() + 60_000;
+      }).finally(() => { maintaining = false; });
+    }, 500);
+  }
+
+  async function balance(current: Connection) {
+    const allowed = () => current === connection && current.acknowledged && current.socket.readyState === WebSocket.OPEN &&
+      !chats.size && !quota?.reached && poolAccess() === 'ready';
+    if (!allowed()) return;
+    await pool.trimIdle(minWarmTabs, idleTabTimeoutMs, allowed);
+    if (!allowed() || Date.now() < retryWarmAt || pool.idle.length >= minWarmTabs || pool.size >= maxWarmTabs) return;
+
+    // Count loading and restored Gemini pages even before their ports connect.
+    const tabs = await browser.tabs.query({});
+    const existing = tabs.filter(t => isGeminiApp(t.pendingUrl) || isGeminiApp(t.url)).length;
+    const missing = Math.min(minWarmTabs - pool.idle.length, maxWarmTabs - Math.max(pool.size, existing));
+    for (let i = 0; i < missing && allowed() && pool.size < maxWarmTabs && pool.idle.length < minWarmTabs; i++) {
+      const lease = crypto.randomUUID();
+      const tab = await pool.create(GEMINI_APP, lease, NAVIGATION_TIMEOUT, allowed);
+      pool.release(tab, lease);
+      publishStatus();
+      if (!tab.ready?.safeToReuse) {
+        retryWarmAt = Date.now() + 60_000;
+        return;
+      }
+    }
+  }
 
   function ready(current: Connection, limits?: Limits) {
     connection = current;
@@ -64,7 +105,10 @@ export function createChatScheduler() {
     if (Number.isInteger(limits?.maxWarmTabs) && limits!.maxWarmTabs! > 0) {
       maxWarmTabs = Math.min(limits!.maxWarmTabs!, 32);
     }
+    minWarmTabs = Math.min(maxWarmTabs, Math.max(0, limits?.minWarmTabs ?? 1));
+    idleTabTimeoutMs = limits?.idleTabTimeoutMs ?? 300_000;
     publishStatus(true);
+    maintain();
   }
 
   function disconnect(current: Connection) {
@@ -80,8 +124,8 @@ export function createChatScheduler() {
     for (const tab of pool.all) {
       const ready = tab.ready;
       if (!ready) continue;
-      if (ready.loggedIn) return 'ready';
-      if (ready.loginRequired) access = 'login_required';
+      if (ready.loginRequired) return 'login_required';
+      if (ready.loggedIn && isGeminiApp(tab.url)) access = 'ready';
     }
     return access;
   }
@@ -101,7 +145,7 @@ export function createChatScheduler() {
       ...(quota ? { quota } : {}),
       tabs: pool.all.map((tab) => ({
         id: tab.id,
-        state: tab.lease ? 'leased' as const : tab.ready?.pageReady ? 'idle' as const : 'opening' as const,
+        state: tab.lease ? 'leased' as const : tab.ready?.safeToReuse && tab.ready.pageReady ? 'idle' as const : 'opening' as const,
         ...(tab.url && GEMINI_CONVERSATION.test(tab.url) ? { conversationUrl: tab.url } : {}),
       })),
     };
@@ -122,7 +166,8 @@ export function createChatScheduler() {
     chats.delete(chat.requestId);
     if (chat.timer !== undefined) clearTimeout(chat.timer);
     if (chat.tab) pool.release(chat.tab, chat.requestId);
-    void publishStatus();
+    publishStatus();
+    maintain();
     return true;
   }
 
@@ -140,7 +185,12 @@ export function createChatScheduler() {
 
   async function prepare(current: Connection, request: Prepare): Promise<void> {
     const { requestId } = request;
-    if (chats.has(requestId)) return;
+    if (connection !== current || chats.has(requestId)) return;
+    const access = poolAccess();
+    if (access === 'login_required') {
+      transmit(current, accessError(requestId, access));
+      return;
+    }
     if (chats.size >= maxConcurrency) {
       transmit(current, {
         type: 'ext:stream_error', requestId, code: 'bridge_busy',
@@ -163,14 +213,15 @@ export function createChatScheduler() {
     try {
       tab = pool.reserveIdle(target, requestId);
       if (tab) {
-        if (tab.url !== target) await pool.navigate(tab, target, NAVIGATION_TIMEOUT);
+        if (tab.url !== target) {
+          if (!await pool.confirmIdle(tab) || chats.get(requestId) !== chat) throw new Error('The tab changed.');
+          await pool.navigate(tab, target, NAVIGATION_TIMEOUT);
+        }
       } else {
-        if (pool.size >= maxWarmTabs) await pool.evictIdle();
-        if (chats.get(requestId) !== chat) return;
         if (pool.size >= maxWarmTabs) throw new Error('The managed Gemini tab pool is full.');
-        tab = await pool.create(target, requestId, NAVIGATION_TIMEOUT);
+        tab = await pool.create(target, requestId, NAVIGATION_TIMEOUT, () => chats.get(requestId) === chat);
       }
-      if (chats.get(requestId) !== chat) return;
+      if (chats.get(requestId) !== chat || chat.cancelling) return;
       if (quota?.reached) {
         fail(chat, quotaStreamError(requestId, quota));
         return;
@@ -180,6 +231,7 @@ export function createChatScheduler() {
         return;
       }
       if (tab.url !== target && target !== GEMINI_APP) {
+        if (!await pool.confirmIdle(tab) || chats.get(requestId) !== chat) throw new Error('The tab changed.');
         await pool.navigate(tab, GEMINI_APP, NAVIGATION_TIMEOUT);
         if (chats.get(requestId) !== chat) return;
         if (!tab.ready?.loggedIn) {
@@ -192,7 +244,7 @@ export function createChatScheduler() {
         fail(chat, quotaStreamError(requestId, tab.ready.quota));
         return;
       }
-      if (!tab.port) throw new Error('The Gemini tab is disconnected.');
+      if (!tab.port || !tab.ready?.safeToReuse) throw new Error('The Gemini tab is unavailable.');
       chat.tab = tab;
       chat.port = tab.port;
       transmit(current, { type: 'ext:chat_ready', requestId, conversationUrl: tab.url });
@@ -213,9 +265,9 @@ export function createChatScheduler() {
       transmit(current, accessError(request.requestId, 'unknown'));
       return;
     }
-    if (chat.running) return;
+    if (chat.running || chat.cancelling) return;
     const { tab, port } = chat;
-    if (!tab || !port || tab.lease !== request.requestId || tab.port !== port || tab.ready?.url !== request.conversationUrl) {
+    if (!tab || !port || tab.lease !== request.requestId || tab.port !== port || !tab.ready?.safeToReuse || tab.ready.url !== request.conversationUrl) {
       fail(chat, accessError(request.requestId, 'unknown'));
       return;
     }
@@ -333,7 +385,8 @@ export function createChatScheduler() {
         }
         pool.update(tab, message);
         rememberQuota(message.quota, message.loggedIn);
-        void publishStatus();
+        publishStatus();
+        maintain();
       } else if (message.type === 'tab:recycle') {
         const chat = chats.get(message.requestId);
         if (chat?.port === port) void recycle(chat);
@@ -363,8 +416,10 @@ export function createChatScheduler() {
       if (chat.cancelling) cancelled(chat, 'closed');
       else failClosedTab(chat);
     }
-    void publishStatus();
+    publishStatus();
+    maintain();
   });
+  browser.windows.onRemoved.addListener(maintain);
 
-  return { ready, disconnect, publishStatus, prepare, dispatch, abort };
+  return { ready, disconnect, publishStatus, prepare, dispatch, abort, maintain };
 }

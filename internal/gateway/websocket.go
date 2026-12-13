@@ -126,8 +126,9 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 	ack := map[string]any{
 		"type": "gw:hello_ack", "connectionId": ext.id, "capabilities": capabilities,
 		"limits": map[string]any{
-			"maxConcurrency": ext.maxConcurrency, "maxQueued": ext.maxQueued, "maxWarmTabs": s.opts.MaxWarmTabs,
-			"maxChatBytes": maxChatBytes, "maxReplyBytes": maxReplyBytes,
+			"maxConcurrency": ext.maxConcurrency, "maxQueued": ext.maxQueued, "minWarmTabs": s.opts.MinWarmTabs, "maxWarmTabs": s.opts.MaxWarmTabs,
+			"idleTabTimeoutMs": s.opts.IdleTabTimeout.Milliseconds(),
+			"maxChatBytes":     maxChatBytes, "maxReplyBytes": maxReplyBytes,
 			"queueTimeoutMs": s.opts.QueueTimeout.Milliseconds(), "runTimeoutMs": s.opts.RunTimeout.Milliseconds(),
 		},
 	}

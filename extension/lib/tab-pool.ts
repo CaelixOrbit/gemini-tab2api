@@ -1,5 +1,5 @@
 import type { Browser } from 'wxt/browser';
-import type { TabReady } from './protocol';
+import { isGeminiApp, type FromTab, type TabReady, type ToTab } from './protocol';
 
 type Port = Browser.runtime.Port;
 
@@ -31,6 +31,7 @@ export class TabPool {
   private readonly navigations = new Map<number, Navigation>();
   private readonly pendingWindows = new Set<number>();
   private openingWindows = 0;
+  private primary?: number;
 
   constructor() {
     browser.windows.onRemoved.addListener((windowId) => this.removePendingWindow(windowId));
@@ -51,7 +52,9 @@ export class TabPool {
 
   closed(tabId: number): PoolTab | undefined {
     this.quarantined.delete(tabId);
-    return this.remove(tabId);
+    const tab = this.remove(tabId);
+    if (this.primary === tabId) this.primary = this.all.find(t => isGeminiApp(t.url))?.id;
+    return tab;
   }
 
   attach(port: Port, tabId: number, windowId: number): PoolTab {
@@ -87,6 +90,8 @@ export class TabPool {
   }
 
   update(tab: PoolTab, ready: TabReady): void {
+    if (isGeminiApp(ready.url)) this.primary ??= tab.id;
+    if (tab.url !== ready.url || !tab.ready?.safeToReuse || !ready.safeToReuse) tab.idleSince = Date.now();
     tab.ready = ready;
     tab.url = ready.url;
     const navigation = this.navigations.get(tab.id);
@@ -100,14 +105,18 @@ export class TabPool {
     tab.idleSince = Date.now();
   }
 
+  get idle(): PoolTab[] {
+    return this.all.filter(tab => this.isIdle(tab));
+  }
+
   reserveIdle(url: string, requestId: string): PoolTab | undefined {
-    const idle = this.all.filter((tab) => this.isIdle(tab) && tab.ready?.pageReady);
+    const idle = this.idle;
     const tab = idle.find((tab) => tab.url === url) ?? idle[0];
     if (tab) tab.lease = requestId;
     return tab;
   }
 
-  async create(url: string, requestId: string, timeout: number): Promise<PoolTab> {
+  async create(url: string, requestId: string, timeout: number, canNavigate: () => boolean): Promise<PoolTab> {
     this.openingWindows++;
     let windowId: number;
     let tabId: number | undefined;
@@ -129,22 +138,29 @@ export class TabPool {
       if (tabId === undefined || !this.pendingWindows.has(windowId)) {
         throw new Error('The managed Gemini tab could not be created.');
       }
+      const current = await browser.tabs.get(tabId);
+      if (current.windowId !== windowId || (current.pendingUrl || current.url) !== 'about:blank' || !canNavigate()) {
+        throw new Error('The new tab is no longer available.');
+      }
       const tab: PoolTab = { id: tabId, windowId, url: '', idleSince: Date.now(), lease: requestId };
       this.tabs.set(tabId, tab);
       await this.navigate(tab, url, timeout);
       if (!tab.port || !tab.ready) throw new Error('The managed Gemini tab disconnected during initialization.');
-      this.pendingWindows.delete(windowId);
       return tab;
     } catch (error) {
-      if (this.pendingWindows.has(windowId)) {
-        try {
-          await browser.windows.remove(windowId);
-          this.removePendingWindow(windowId);
-        } catch {
-          // Keep the window counted until the browser reports that it closed.
+      // Login, restriction redirects and replacement documents belong to the
+      // user. Only clean up an untouched blank tab we just created.
+      if (tabId !== undefined) {
+        const tab = this.tabs.get(tabId);
+        if (tab) this.release(tab, requestId);
+        const current = await browser.tabs.get(tabId).catch(() => undefined);
+        if (current?.windowId === windowId && current.url === 'about:blank' && !current.pendingUrl) {
+          await browser.tabs.remove(tabId).catch(() => {});
         }
       }
       throw error;
+    } finally {
+      this.pendingWindows.delete(windowId);
     }
   }
 
@@ -163,19 +179,53 @@ export class TabPool {
     }
   }
 
-  async evictIdle(): Promise<boolean> {
-    const idle = this.all.filter((tab) => this.isIdle(tab)).sort((a, b) => a.idleSince - b.idleSince);
-    const tab = idle[0];
-    if (!tab) return false;
-    tab.closing = true;
-    try {
-      await browser.windows.remove(tab.windowId).catch(() => browser.tabs.remove(tab.id));
-      this.remove(tab.id);
-      return true;
-    } catch {
-      return false;
-    } finally {
-      tab.closing = false;
+  // Ask the original content script again immediately before overwriting
+  // or closing its page. A replacement document cannot answer on this port.
+  async confirmIdle(tab: PoolTab): Promise<boolean> {
+    const { port, id, url, idleSince } = tab;
+    if (!port || !isGeminiApp(url)) return false;
+    const safe = await new Promise<boolean>(resolve => {
+      const nonce = crypto.randomUUID();
+      const timer = setTimeout(() => finish(false), 1_500);
+      function finish(ok: boolean) {
+        clearTimeout(timer);
+        port!.onMessage.removeListener(reply);
+        resolve(ok);
+      }
+      function reply(message: FromTab) {
+        if (message.type === 'tab:idle' && message.nonce === nonce) finish(message.safe && message.url === url);
+      }
+      port.onMessage.addListener(reply);
+      try {
+        port.postMessage({ type: 'check_idle', nonce } satisfies ToTab);
+      } catch {
+        finish(false);
+      }
+    });
+    if (!safe) return false;
+    const current = await browser.tabs.get(id).catch(() => undefined);
+    return !!current && !current.pendingUrl && current.url === url && !current.pinned &&
+      this.tabs.get(id) === tab && tab.port === port && tab.url === url && tab.idleSince === idleSince &&
+      !!tab.ready?.safeToReuse && !this.quarantined.has(id);
+  }
+
+  async trimIdle(min: number, timeout: number, allowed: () => boolean): Promise<void> {
+    const cutoff = Date.now() - timeout;
+    const oldest = this.idle.filter(tab => tab.id !== this.primary && tab.idleSince <= cutoff)
+      .sort((a, b) => a.idleSince - b.idleSince);
+    for (const tab of oldest) {
+      if (!allowed() || this.idle.length <= Math.max(1, min)) return;
+      if (!this.isIdle(tab) || !await this.confirmIdle(tab)) continue;
+      // A real request may have won the lease while the check was in flight.
+      if (!allowed() || tab.id === this.primary || !this.isIdle(tab) ||
+          tab.idleSince > cutoff || this.idle.length <= Math.max(1, min)) continue;
+      tab.closing = true;
+      try {
+        await browser.tabs.remove(tab.id);
+        if (this.tabs.get(tab.id) === tab) this.closed(tab.id);
+      } catch {
+        tab.closing = false;
+      }
     }
   }
 
@@ -187,6 +237,7 @@ export class TabPool {
   }
 
   private isIdle(tab: PoolTab): boolean {
-    return !tab.lease && !tab.closing && !this.pendingWindows.has(tab.windowId);
+    return !!tab.port && isGeminiApp(tab.url) && !!tab.ready?.loggedIn && tab.ready.pageReady && tab.ready.safeToReuse &&
+      !tab.lease && !tab.closing && !this.pendingWindows.has(tab.windowId) && !this.navigations.has(tab.id);
   }
 }

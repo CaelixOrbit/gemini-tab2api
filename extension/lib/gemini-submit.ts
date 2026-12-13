@@ -3,14 +3,12 @@ import type { Attachment, ChatStage } from './protocol';
 import { uploadAttachments } from './gemini-attachments';
 import { modelPickerReady, selectModel } from './gemini-models';
 import {
-  editorIn, enabled, hasLoginPrompt, loginError, readyEditor, requireQuotaAvailable, sendButton, stopButtons, uiError, waitFor,
+  editorIn, hasAttachmentDraft, hasEditorDraft, hasLoginPrompt, loginError, readyEditor, requireQuotaAvailable, sendButton, stopButtons, uiError, waitFor,
 } from './gemini-dom';
 
 function writable(editor: HTMLElement): void {
   if (hasLoginPrompt()) throw loginError();
-  const draft = editor instanceof HTMLTextAreaElement ? editor.value.length > 0 :
-    !!editor.textContent || !!editor.querySelector('img, video, iframe, [contenteditable="false"]');
-  if (editorIn() !== editor || !enabled(editor) || editor.hasAttribute('readonly') || stopButtons().length || draft) {
+  if (readyEditor() !== editor || hasEditorDraft(editor) || hasAttachmentDraft(editor)) {
     throw uiError('The Gemini editor is busy or already contains a draft.');
   }
 }

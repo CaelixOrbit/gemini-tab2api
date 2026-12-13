@@ -13,32 +13,36 @@ import (
 )
 
 type Config struct {
-	SilentStart    bool   `json:"silent_start"`
-	CloseToTray    bool   `json:"close_to_tray"`
-	Port           int    `json:"port"`
-	APIKey         string `json:"api_key"`
-	BrowserMode    string `json:"browser_mode"`
-	MaxConcurrency int    `json:"max_concurrency"`
-	MaxQueued      int    `json:"max_queued"`
-	MaxWarmTabs    int    `json:"max_warm_tabs"`
-	QueueTimeoutMs int    `json:"queue_timeout_ms"`
-	RunTimeoutMs   int    `json:"run_timeout_ms"`
-	DefaultModel   string `json:"default_model"`
-	DefaultEffort  string `json:"default_effort"`
+	SilentStart      bool   `json:"silent_start"`
+	CloseToTray      bool   `json:"close_to_tray"`
+	Port             int    `json:"port"`
+	APIKey           string `json:"api_key"`
+	BrowserMode      string `json:"browser_mode"`
+	MaxConcurrency   int    `json:"max_concurrency"`
+	MaxQueued        int    `json:"max_queued"`
+	MinWarmTabs      int    `json:"min_warm_tabs"`
+	MaxWarmTabs      int    `json:"max_warm_tabs"`
+	IdleTabTimeoutMs int    `json:"idle_tab_timeout_ms"`
+	QueueTimeoutMs   int    `json:"queue_timeout_ms"`
+	RunTimeoutMs     int    `json:"run_timeout_ms"`
+	DefaultModel     string `json:"default_model"`
+	DefaultEffort    string `json:"default_effort"`
 }
 
 func LoadOrCreateConfig(e env.Env) (Config, error) {
 	cfg := Config{
-		CloseToTray:    true,
-		Port:           e.DefaultPort,
-		BrowserMode:    "hidden",
-		MaxConcurrency: 6,
-		MaxQueued:      6,
-		MaxWarmTabs:    8,
-		QueueTimeoutMs: 30000,
-		RunTimeoutMs:   330000,
-		DefaultModel:   "gemini-4-neon",
-		DefaultEffort:  "high",
+		CloseToTray:      true,
+		Port:             e.DefaultPort,
+		BrowserMode:      "hidden",
+		MaxConcurrency:   6,
+		MaxQueued:        6,
+		MinWarmTabs:      1,
+		MaxWarmTabs:      8,
+		IdleTabTimeoutMs: 300000,
+		QueueTimeoutMs:   30000,
+		RunTimeoutMs:     330000,
+		DefaultModel:     "gemini-4-neon",
+		DefaultEffort:    "high",
 	}
 	data, err := os.ReadFile(e.ConfigPath)
 	switch {

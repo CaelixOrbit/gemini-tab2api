@@ -182,7 +182,8 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 4. **标签页池与并发隔离（已实现）**：
    - **分支并存与并发隔离**：主 Agent 与并发子 Agent（如共享同一 `prompt_cache_key` 的多个 `explore` 任务）因历史消息前缀不同，各自生成独立的 `prefix_hash`，天然隔离到不同网页标签页互不干扰；用户在客户端修改历史消息时亦自动开启新分支且**绝不关闭或销毁同命名空间下的旧标签页**。
    - **目标 URL 忙碌自动分叉**：并发互斥锁由 Go 网关在内存中维护（`map[string]bool`），粒度绑定在具体的 `conversation_url` 上。同一命名空间下的不同分支可在 `max_concurrency` 配额内完全并行执行；若极短时间内多个请求命中相同的路由键且目标 `conversation_url` 正被占用，后到请求自动跳过复用并**新开一个空白对话标签页并发执行**，不返回 `409`。
-   - **可配置标签页池上限（LRU 淘汰与恢复）**：活跃浏览器标签页上限由 `config.json` 中的 `max_warm_tabs` 控制（默认 `8`）。当需要新开对话且活跃标签页达到上限时，按 LRU 策略自动关闭最久未活动的**空闲**标签页以释放内存；因 `conversation_url` 仍持久化在 SQLite 中，后续若再次命中该分支，在池中重新导航打开该 URL 即可无缝恢复。
+   - **标签页管理范围**：独立 Chromium 里所有与扩展建立连接的 Gemini 对话页都由同一标签页池管理，包括用户手动打开的页面。扩展按当前连接重建内存池，不持久化标签页名单。关闭标签页不会删除 SQLite 的续聊检查点。
+   - **预热和回收**：扩展按分钟维护标签页池。`min_warm_tabs` 默认 1，设为 0 可关闭主动预热。`max_warm_tabs` 默认 8，预热下限不超过上限。`idle_tab_timeout_ms` 默认 300000（5 分钟），达到空闲时限后按需回收。需要新开页面且已达上限时优先回收最久未活动的空闲页。回收保留最后一个主页面，并跳过有草稿、正在生成或被请求占用的页面。
 
 ### 5.2 SQLite 数据库结构（`state.sqlite3`）
 
@@ -214,7 +215,9 @@ PRAGMA busy_timeout = 5000;
   "browser_mode": "hidden",
   "max_concurrency": 6,
   "max_queued": 6,
+  "min_warm_tabs": 1,
   "max_warm_tabs": 8,
+  "idle_tab_timeout_ms": 300000,
   "queue_timeout_ms": 30000,
   "run_timeout_ms": 330000,
   "default_model": "gemini-4-neon",
@@ -246,9 +249,9 @@ PRAGMA busy_timeout = 5000;
 | 方向 / 消息 `type` | 载荷字段定义（`?` 表示可选省略） |
 | :--- | :--- |
 | **E→G `ext:hello`** | `protocol: 1`, `env: "prod" \| "dev"`, `instanceId: string`, `pairingKey: string`, `capabilities: string[]`（`singleTabText`, `resumeConversations`） |
-| **G→E `gw:hello_ack`** | `connectionId: string`, `capabilities: string[]`（确认支持的能力）, `limits: { maxConcurrency, maxQueued, maxWarmTabs, maxChatBytes, maxReplyBytes, queueTimeoutMs, runTimeoutMs }` |
+| **G→E `gw:hello_ack`** | `connectionId: string`, `capabilities: string[]`（确认支持的能力）, `limits: { maxConcurrency, maxQueued, minWarmTabs, maxWarmTabs, idleTabTimeoutMs, maxChatBytes, maxReplyBytes, queueTimeoutMs, runTimeoutMs }` |
 | **G→E `gw:get_status`** | 无额外字段（主动查询当前标签页状态） |
-| **E→G `ext:status`** | `access: "unknown" \| "ready" \| "login_required" \| "restricted"`, `quota?: { reached: boolean, resetAt?: number }`, `availableModels?: string[]`, `tabs: { id: number, state: "opening" \| "idle" \| "leased", conversationUrl?: string }[]`（当前最多一项） |
+| **E→G `ext:status`** | `access: "unknown" \| "ready" \| "login_required" \| "restricted"`, `quota?: { reached: boolean, resetAt?: number }`, `availableModels?: string[]`, `tabs: { id: number, state: "opening" \| "idle" \| "leased", conversationUrl?: string }[]` |
 | **G→E `gw:ping` / E→G `ext:pong`** | `nonce: number` |
 | **G→E `gw:prepare_chat`** | `requestId: string`, `conversationUrl?: string`（可省略或为已匹配的精确会话 URL） |
 | **E→G `ext:chat_ready`** | `requestId: string`, `conversationUrl: string`（确认的精确会话 URL 或 `https://gemini.google.com/app`） |
@@ -272,7 +275,6 @@ PRAGMA busy_timeout = 5000;
 - **额满停发**：网关在入队、唤醒、准备和派发前检查已知额度，额满时返回 `429 rate_limit_exceeded`，不试发请求；扩展在导航、上传和实际点击前也检查。`Retry-After` 优先使用可信未来重置时刻的剩余秒数（向上取整），未知或已过时时用 `60` 秒作为重试提示，不视为恢复。
 - **取消收敛**：扩展每次准备导航最多等待约 `15 s`，网关等待准备确认最多 `20 s`（不含 WS 写入）。取消或准备超时后，网关用同一 `requestId` 发送 `gw:abort_request`。扩展按该请求的租约取消准备或向对应页面发送 `abort_chat`。已经提交的请求在 `5 s` 内尝试停止生成，无法确认停止时只回收该请求的标签页。只有 `ext:request_cancelled` 表示取消确认，`recycle` 的 `closed` 和 `failed` 分别表示关闭标签页成功和失败。省略时不推断回收结果。
 - **取消隔离**：客户端断开后，网关丢弃该请求的后续增量，写入取消帧最多等待 `5 s`，写入成功后另等 `7 s`。收到终态、扩展实际断线或确认超时后，释放对应的会话 URL 锁和并发名额并唤醒排队请求。单次确认超时不会断开共享扩展连接。正常终态与取消发生竞争时不误报为取消成功，释放后忽略该请求的迟到消息。
-- **后续设计**：多标签页并发和全局工作集预算仍保留为后续能力，不由本协议的单标签页流程启用。
 
 ### 6.4 受管浏览器窗口状态机与无缝后台切换
 

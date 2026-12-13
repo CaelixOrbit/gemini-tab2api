@@ -76,6 +76,29 @@ export function composer(editor: HTMLElement): ParentNode {
   return nearest ?? editor.closest('.text-input-field') ?? document;
 }
 
+export function hasEditorDraft(editor: HTMLElement): boolean {
+  if (editor instanceof HTMLTextAreaElement) return editor.value.length > 0;
+  return !!editor.textContent || !!editor.querySelector('img, video, iframe, [contenteditable="false"]');
+}
+
+export function hasAttachmentDraft(editor: HTMLElement): boolean {
+  // Preview cards and upload progress live outside the editable element.
+  const scope = editor.closest('input-area-v2') ?? composer(editor);
+  // The upload picker can be hosted outside the composer.
+  if (Array.from(document.querySelectorAll<HTMLInputElement>('input[type="file"]')).some(input => input.files?.length)) return true;
+  if (visible('.gem-attachment-tile, .file-preview-container', scope).some(tile =>
+    tile.matches('.gem-attachment-tile') || tile.querySelector('img') || tile.textContent?.trim())) return true;
+
+  const progress = '[aria-busy="true"], [role="progressbar"], progress, mat-progress-bar, mat-progress-spinner, .uploading, .upload-error, .attachment-error';
+  if (visible(progress, scope).length || (scope instanceof HTMLElement && scope.matches(progress))) return true;
+  const states = visible('[data-upload-state], [data-upload-status]', scope);
+  if (scope instanceof HTMLElement) states.push(scope);
+  return states.some(node => {
+    const state = node.dataset.uploadState || node.dataset.uploadStatus;
+    return state && !/^(ready|idle|empty)$/i.test(state);
+  });
+}
+
 export function stopButtons() {
   return visible<HTMLButtonElement>(STOP);
 }

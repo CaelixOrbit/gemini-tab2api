@@ -47,6 +47,7 @@ export type RunChat = {
   env?: 'prod' | 'dev';
 };
 export type ToTab = RunChat
+  | { type: 'check_idle'; nonce: string }
   | { type: 'wake'; id: number; active: boolean }
   | { type: 'abort_chat'; requestId: string } | { type: 'check_quota'; requestId: string };
 
@@ -87,11 +88,13 @@ export type TabReady = {
   resumeConversations: true;
   loggedIn: boolean;
   pageReady: boolean;
+  safeToReuse: boolean;
   loginRequired?: boolean;
   quota?: QuotaStatus;
   availableModels?: string[];
 };
 export type FromTab = TabReady
+  | { type: 'tab:idle'; nonce: string; safe: boolean; url: string }
   | { type: 'tab:recycle'; requestId: string }
   | { type: 'tab:wait'; id: number; ms: number; requestId?: string }
   | { type: 'tab:event'; event: TabEvent } | { type: 'tab:quota'; requestId: string; quota?: QuotaStatus };

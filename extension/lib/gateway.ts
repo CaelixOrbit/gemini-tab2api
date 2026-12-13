@@ -8,7 +8,7 @@ type Bootstrap = {
   wsUrl: string;
   pairingKey: string;
 };
-export type Limits = { maxConcurrency?: number; maxQueued?: number; maxWarmTabs?: number };
+export type Limits = { maxConcurrency?: number; maxQueued?: number; maxWarmTabs?: number; minWarmTabs?: number; idleTabTimeoutMs?: number };
 type GatewayMessage =
   | { type: 'gw:hello_ack'; capabilities?: string[]; limits?: Limits }
   | { type: 'gw:ping'; nonce: number }
@@ -33,6 +33,7 @@ type GatewayHandlers = {
   prepare(connection: Connection, request: Prepare): Promise<void>;
   dispatch(connection: Connection, request: ChatRequest): void;
   abort(requestId: string): void;
+  maintain(): void;
 };
 
 const CONNECT_ALARM = 'gemini-tab2api-connect';
@@ -124,7 +125,9 @@ export function startGateway(handlers: GatewayHandlers) {
   }
 
   browser.alarms.onAlarm.addListener((alarm) => {
-    if (alarm.name === CONNECT_ALARM) void connect();
+    if (alarm.name !== CONNECT_ALARM) return;
+    if (connection?.acknowledged) handlers.maintain();
+    else void connect();
   });
   void browser.alarms.create(CONNECT_ALARM, { periodInMinutes: 1 });
   void connect();

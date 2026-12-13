@@ -48,6 +48,12 @@ export default defineContentScript({
       if (clearQuota.confirmed) return quota;
     }
 
+    let composing = false;
+    function safeToReuse(editor: HTMLElement | undefined): boolean {
+      return !!editor && !runner.busy && !composing && isGeminiApp(location.href) &&
+        !dom.hasEditorDraft(editor) && !dom.hasAttachmentDraft(editor);
+    }
+
     function reportReady() {
       if (document.readyState === 'loading') return;
       const url = location.href;
@@ -58,7 +64,8 @@ export default defineContentScript({
       if (!loggedIn) availableModels = undefined;
       else availableModels = visibleModels() ?? availableModels;
       // A new conversation can render the editor before the picker becomes interactive.
-      const pageReady = loggedIn && !!dom.readyEditor() && modelPickerReady();
+      const editor = loggedIn ? dom.readyEditor() : undefined;
+      const pageReady = !!editor && modelPickerReady();
       if (!pageReady && !loginRequired && !runner.busy && performance.now() < readinessDeadline) {
         readinessTimer ??= delay(250).then(() => {
           readinessTimer = undefined;
@@ -66,7 +73,7 @@ export default defineContentScript({
         });
       }
       const message = {
-        type: 'tab:ready', url, loggedIn, pageReady, resumeConversations: true,
+        type: 'tab:ready', url, loggedIn, pageReady, safeToReuse: safeToReuse(editor), resumeConversations: true,
         ...(loginRequired ? { loginRequired } : {}),
         ...(quota ? { quota } : {}),
         ...(availableModels !== undefined ? { availableModels } : {}),
@@ -107,27 +114,38 @@ export default defineContentScript({
       bindClock(connection);
       connection.onMessage.addListener((message: ToTab) => {
         if (port !== connection) return;
-        if (message.type === 'check_quota') {
+        if (message.type === 'check_idle') {
+          // Do not rely on the last debounced report when a tab may be closed.
+          const safe = document.readyState !== 'loading' && !dom.hasLoginPrompt() && safeToReuse(dom.readyEditor());
+          send({ type: 'tab:idle', nonce: message.nonce, safe, url: location.href }, connection);
+        } else if (message.type === 'check_quota') {
           send({ type: 'tab:quota', requestId: message.requestId, quota: dom.quotaStatus() }, connection);
         } else if (message.type === 'abort_chat') {
           runner.abort(message.requestId);
         } else if (message.type === 'run_chat') {
           runner.start(message, connection);
+          reportReady();
         }
       });
       reportReady();
     }
 
     let reportTimer: Promise<void> | undefined;
-    const observer = new MutationObserver(() => {
+    function scheduleReport() {
       reportTimer ??= delay(50).then(() => {
         reportTimer = undefined;
         reportReady();
       });
-    });
+    }
+    // Textarea values, IME composition and selected files need not mutate the DOM.
+    document.addEventListener('input', scheduleReport, true);
+    document.addEventListener('change', scheduleReport, true);
+    document.addEventListener('compositionstart', () => { composing = true; scheduleReport(); }, true);
+    document.addEventListener('compositionend', () => { composing = false; scheduleReport(); }, true);
+    const observer = new MutationObserver(scheduleReport);
     observer.observe(document, {
       childList: true, subtree: true, characterData: true, attributes: true,
-      attributeFilter: ['class', 'style', 'hidden', 'inert', 'aria-hidden', 'aria-expanded', 'aria-label', 'aria-disabled', 'aria-readonly', 'aria-busy', 'disabled', 'readonly', 'contenteditable', 'role', 'href', 'data-test-id'],
+      attributeFilter: ['class', 'style', 'hidden', 'inert', 'aria-hidden', 'aria-expanded', 'aria-label', 'aria-disabled', 'aria-readonly', 'aria-busy', 'disabled', 'readonly', 'contenteditable', 'role', 'href', 'data-test-id', 'data-upload-state', 'data-upload-status', 'value'],
     });
     document.addEventListener('DOMContentLoaded', reportReady, { once: true });
     document.addEventListener('visibilitychange', reportReady);

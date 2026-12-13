@@ -39,7 +39,9 @@ type Options struct {
 	RunTimeout      time.Duration
 	MaxConcurrency  int
 	MaxQueued       int
+	MinWarmTabs     int
 	MaxWarmTabs     int
+	IdleTabTimeout  time.Duration
 	Logger          *logs.Store
 }
 
@@ -90,6 +92,10 @@ func New(opts Options) *Server {
 	}
 	if opts.MaxWarmTabs <= 0 {
 		opts.MaxWarmTabs = 8
+	}
+	opts.MinWarmTabs = min(max(0, opts.MinWarmTabs), opts.MaxWarmTabs)
+	if opts.IdleTabTimeout <= 0 {
+		opts.IdleTabTimeout = 5 * time.Minute
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	s := &Server{opts: opts, ctx: ctx, stop: stop, inFlightURLs: make(map[string]bool)}

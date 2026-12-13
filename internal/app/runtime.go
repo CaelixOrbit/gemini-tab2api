@@ -100,7 +100,9 @@ func run(ctx context.Context, e env.Env, cfg storage.Config, session *desktop.Se
 		RunTimeout:      time.Duration(cfg.RunTimeoutMs) * time.Millisecond,
 		MaxConcurrency:  cfg.MaxConcurrency,
 		MaxQueued:       cfg.MaxQueued,
+		MinWarmTabs:     cfg.MinWarmTabs,
 		MaxWarmTabs:     cfg.MaxWarmTabs,
+		IdleTabTimeout:  time.Duration(cfg.IdleTabTimeoutMs) * time.Millisecond,
 	})
 	addr, err := server.Start()
 	if err != nil {
