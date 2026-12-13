@@ -252,7 +252,7 @@ PRAGMA busy_timeout = 5000;
 | **E→G `ext:stream_delta`** | `requestId: string`, `channel: "text"`, `delta: string` |
 | **E→G `ext:stream_done`** | `requestId: string`, `source: "network"`, `conversationUrl?: string`（无有效 URL 的新会话可省略）, `quota?`（同 `ext:status`，终态仅上报额满） |
 | **E→G `ext:stream_error`** | `requestId: string`, `code: string`, `message: string`, `httpStatus?: number`, `retryAfterSec?: number`, `quota?`（同上） |
-| **E→G `ext:request_cancelled`** | `requestId: string`, `quota?`（同上；此帧仍是 `gw:abort_request` 的唯一取消终态） |
+| **E→G `ext:request_cancelled`** | `requestId: string`、`quota?`、`recycle?: "closed" \| "failed"`（仅在尝试回收标签页时上报） |
 
 ### 6.2 扩展内部三层通信（SW ↔ Content ↔ MAIN）
 
@@ -263,7 +263,8 @@ PRAGMA busy_timeout = 5000;
 
 - **并发入口与背压**：网关按 `max_concurrency`（默认 `6`）并发派发，最多排队 `max_queued`（默认 `6`）个请求；队列满或等待超时返回 `429 bridge_busy`。同一 `conversation_url` 的并发命中由网关内存互斥锁处理，后到请求自动新开空白对话标签页分叉，不返回 `409`。
 - **额满停发**：网关在入队、唤醒、准备和派发前检查已知额度，额满时返回 `429 rate_limit_exceeded`，不试发请求；扩展在导航、上传和实际点击前也检查。`Retry-After` 优先使用可信未来重置时刻的剩余秒数（向上取整），未知或已过时时用 `60` 秒作为重试提示，不视为恢复。
-- **取消收敛**：扩展每次准备导航最多等待约 `8 s`，网关等待准备确认最多 `20 s`（不含 WS 写入）。取消或准备超时后，网关用同一 `requestId` 发送 `gw:abort_request`。准备中取消会释放待发送任务，已经发给内容脚本的任务沿用 `abort_chat`；等到终态或超过 `5 s` 宽限期后才释放队列槽位，超时则断开该扩展连接。
+- **取消收敛**：扩展每次准备导航最多等待约 `15 s`，网关等待准备确认最多 `20 s`（不含 WS 写入）。取消或准备超时后，网关用同一 `requestId` 发送 `gw:abort_request`。扩展按该请求的租约取消准备或向对应页面发送 `abort_chat`。已经提交的请求在 `5 s` 内尝试停止生成，无法确认停止时只回收该请求的标签页。只有 `ext:request_cancelled` 表示取消确认，`recycle` 的 `closed` 和 `failed` 分别表示关闭标签页成功和失败。省略时不推断回收结果。
+- **取消隔离**：客户端断开后，网关丢弃该请求的后续增量，写入取消帧最多等待 `5 s`，写入成功后另等 `7 s`。收到终态、扩展实际断线或确认超时后，释放对应的会话 URL 锁和并发名额并唤醒排队请求。单次确认超时不会断开共享扩展连接。正常终态与取消发生竞争时不误报为取消成功，释放后忽略该请求的迟到消息。
 - **后续设计**：多标签页并发和全局工作集预算仍保留为后续能力，不由本协议的单标签页流程启用。
 
 ### 6.4 受管浏览器窗口状态机与无缝后台切换

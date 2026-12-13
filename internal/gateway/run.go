@@ -9,13 +9,14 @@ import (
 )
 
 type chatRun struct {
-	id       string
-	prepared chan string
-	deltas   chan string
-	done     chan struct{}
-	discard  chan struct{}
-	result   extensionMessage
-	progress *chatProgress
+	targetURL string
+	id        string
+	prepared  chan string
+	deltas    chan string
+	done      chan struct{}
+	discard   chan struct{}
+	result    extensionMessage
+	progress  *chatProgress
 }
 
 func (e *extension) beginLocked(requestID string) *chatRun {
@@ -88,28 +89,56 @@ func (s *Server) prepareChat(ctx context.Context, ext *extension, run *chatRun, 
 
 func (s *Server) abortAndRelease(ext *extension, run *chatRun) {
 	defer s.release(ext, run)
-	close(run.discard)
 	if run.finished() || ext.ctx.Err() != nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ext.ctx, abortGrace)
-	defer cancel()
-	if ext.write(ctx, map[string]string{"type": "gw:abort_request", "requestId": run.id}) != nil {
+
+	details := logs.Details{"request_id": run.id, "connection_id": ext.id}
+	writeCtx, cancel := context.WithTimeout(ext.ctx, wsWriteTimeout)
+	err := ext.write(writeCtx, map[string]string{"type": "gw:abort_request", "requestId": run.id})
+	cancel()
+	if err != nil {
+		// An actual WebSocket write failure invalidates the connection.
 		s.disconnect(ext)
-		s.opts.Logger.Record(logs.Error, "gateway.chat_abort_failed", "未能向扩展发送取消请求", logs.Details{"request_id": run.id, "connection_id": ext.id, "reason": "abort_write_failed"})
+		details["reason"] = "abort_write_failed"
+		s.opts.Logger.Record(logs.Error, "gateway.chat_abort_failed", "未能向扩展发送取消请求", details)
 		return
 	}
+
+	// The confirmation deadline belongs only to this request. It must not
+	// cancel the shared socket or the other tabs' work.
+	timer := time.NewTimer(abortGrace)
+	defer timer.Stop()
 	select {
 	case <-run.done:
-		s.opts.Logger.Record(logs.Info, "gateway.chat_abort_settled", "扩展已结束处理取消的请求", logs.Details{"request_id": run.id, "connection_id": ext.id})
-	case <-ctx.Done():
-		if !run.finished() {
-			reason := "extension_disconnected"
-			if ctx.Err() == context.DeadlineExceeded {
-				reason = "abort_timeout"
-			}
-			s.disconnect(ext)
-			s.opts.Logger.Record(logs.Error, "gateway.chat_abort_failed", "未收到扩展的取消确认，连接已断开", logs.Details{"request_id": run.id, "connection_id": ext.id, "reason": reason})
-		}
+	case <-ext.ctx.Done():
+	case <-timer.C:
 	}
+	if !run.finished() {
+		message := "等待取消确认超时，已释放该请求的并发名额"
+		details["reason"] = "abort_timeout"
+		if ext.ctx.Err() != nil {
+			message = "等待取消确认时扩展连接已断开"
+			details["reason"] = "extension_disconnected"
+		}
+		s.opts.Logger.Record(logs.Warn, "gateway.chat_abort_failed", message, details)
+		return
+	}
+
+	// A normal terminal frame can race the abort. It frees the slot but
+	// cannot confirm that the extension stopped or recycled the page.
+	if run.result.Type != "ext:request_cancelled" {
+		return
+	}
+	message := "扩展已确认取消请求"
+	switch run.result.Recycle {
+	case "closed":
+		details["recycle"] = "closed"
+		message = "扩展已取消请求并关闭对应标签页"
+	case "failed":
+		details["recycle"] = "failed"
+		s.opts.Logger.Record(logs.Warn, "gateway.chat_abort_failed", "扩展已确认取消，但未能关闭对应标签页", details)
+		return
+	}
+	s.opts.Logger.Record(logs.Info, "gateway.chat_abort_settled", message, details)
 }

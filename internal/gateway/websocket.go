@@ -20,7 +20,7 @@ const (
 	prepareTimeout   = 20 * time.Second
 	pingInterval     = 20 * time.Second
 	idleTimeout      = 60 * time.Second
-	abortGrace       = 5 * time.Second
+	abortGrace       = 7 * time.Second
 )
 
 type extension struct {

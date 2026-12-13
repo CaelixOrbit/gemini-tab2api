@@ -14,7 +14,7 @@ type conversationRoute struct {
 	checkpoint storage.Checkpoint
 }
 
-// A non-empty targetURL is claimed until the caller finishes relaying the reply.
+// A non-empty targetURL is claimed until the request releases its slot, including cancellation.
 func (s *Server) lookupConversation(ctx context.Context, cacheKey, prefixHash string, diagnostic *chatDiagnostic) (conversationRoute, *apiError) {
 	route := conversationRoute{db: s.opts.DB}
 	if cacheKey != "" {

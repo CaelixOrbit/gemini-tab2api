@@ -43,6 +43,7 @@ type quotaStatus struct {
 }
 
 type extensionMessage struct {
+	Recycle         string          `json:"recycle"`
 	Network         json.RawMessage `json:"network"`
 	Type            string          `json:"type"`
 	Nonce           *uint64         `json:"nonce"`

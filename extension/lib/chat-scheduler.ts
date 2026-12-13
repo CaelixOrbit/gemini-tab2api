@@ -14,11 +14,16 @@ type Chat = {
   port?: Browser.runtime.Port;
   running?: boolean;
   cancelling?: boolean;
+  recycling?: boolean;
+  timedOut?: boolean;
+  submitted?: boolean;
+  target?: string;
   timer?: ReturnType<typeof setTimeout>;
 };
 
 const NAVIGATION_TIMEOUT = 15_000;
-const ABORT_GRACE = 5_000;
+const STOP_GRACE = 4_000;
+const RECYCLE_GRACE = 1_000;
 const RUN_TIMEOUT = 330_000;
 const DEFAULT_MAX_CONCURRENCY = 6;
 const DEFAULT_MAX_WARM_TABS = 8;
@@ -66,8 +71,7 @@ export function createChatScheduler() {
     connection = undefined;
     for (const chat of [...chats.values()]) {
       if (chat.connection !== current) continue;
-      if (chat.running && chat.port) toTab(chat.port, { type: 'abort_chat', requestId: chat.requestId });
-      discard(chat);
+      abort(chat.requestId);
     }
   }
 
@@ -220,29 +224,70 @@ export function createChatScheduler() {
       return;
     }
     chat.running = true;
+    chat.target = request.conversationUrl;
     if (!toTab(port, { ...request, type: 'run_chat', env: current.env })) {
       fail(chat, accessError(request.requestId, 'unknown'));
       return;
     }
-    chat.timer = setTimeout(() => fail(chat, {
-      type: 'ext:stream_error', requestId: chat.requestId,
-      code: 'gemini_reply_timeout', message: 'Gemini did not finish the reply in time.', httpStatus: 504,
-    }), RUN_TIMEOUT);
+    chat.timer = setTimeout(() => {
+      if (chats.get(chat.requestId) !== chat || chat.cancelling) return;
+      chat.timedOut = true;
+      abort(chat.requestId);
+    }, RUN_TIMEOUT);
+  }
+
+  function cancelled(chat: Chat, recycle?: 'closed' | 'failed') {
+    if (!discard(chat)) return;
+    const requestId = chat.requestId;
+    if (chat.timedOut) {
+      transmit(chat.connection, {
+        type: 'ext:stream_error', requestId, code: 'gemini_reply_timeout',
+        message: 'Gemini did not finish the reply in time.', httpStatus: 504,
+      });
+    } else {
+      transmit(chat.connection, { type: 'ext:request_cancelled', requestId, recycle });
+    }
+  }
+
+  async function recycle(chat: Chat) {
+    const { requestId, tab, port } = chat;
+    if (!chat.cancelling || chat.recycling || chats.get(requestId) !== chat) return;
+    chat.recycling = true;
+    clearTimeout(chat.timer);
+    if (!tab || !port || tab.lease !== requestId || tab.port !== port) {
+      cancelled(chat, 'failed');
+      return;
+    }
+
+    // Keep a failed close quarantined. Only removal or a new document may
+    // make the tab available again, not the ordinary release on cancellation.
+    pool.quarantine(tab);
+    chat.timer = setTimeout(() => cancelled(chat, 'failed'), RECYCLE_GRACE);
+    try {
+      const current = await browser.tabs.get(tab.id);
+      if (chats.get(requestId) !== chat || tab.lease !== requestId || tab.port !== port ||
+          current.pendingUrl || !current.url || current.url !== chat.target) {
+        cancelled(chat, 'failed');
+        return;
+      }
+      await browser.tabs.remove(tab.id);
+      cancelled(chat, 'closed');
+    } catch {
+      cancelled(chat, 'failed');
+    }
   }
 
   function abort(requestId: string): void {
     const chat = chats.get(requestId);
-    if (!chat) return;
+    if (!chat || chat.cancelling) return;
     chat.cancelling = true;
-    if (chat.running && chat.port && toTab(chat.port, { type: 'abort_chat', requestId })) {
-      setTimeout(() => {
-        if (!discard(chat)) return;
-        transmit(chat.connection, { type: 'ext:request_cancelled', requestId });
-      }, ABORT_GRACE);
+    clearTimeout(chat.timer);
+    if (!chat.running || !chat.port) {
+      cancelled(chat);
       return;
     }
-    if (!discard(chat)) return;
-    transmit(chat.connection, { type: 'ext:request_cancelled', requestId });
+    chat.timer = setTimeout(() => void recycle(chat), STOP_GRACE);
+    if (!toTab(chat.port, { type: 'abort_chat', requestId })) void recycle(chat);
   }
 
   browser.runtime.onConnect.addListener((port) => {
@@ -258,8 +303,12 @@ export function createChatScheduler() {
     port.onDisconnect.addListener(() => {
       void browser.runtime.lastError;
       const chat = tab.lease ? chats.get(tab.lease) : undefined;
+      if (chat?.port === port && chat.cancelling && tab.port === port) pool.quarantine(tab);
       pool.disconnect(tab, port);
-      if (chat?.port === port) failClosedTab(chat);
+      if (chat?.port === port && !chat.recycling) {
+        if (chat.cancelling) cancelled(chat, 'failed');
+        else failClosedTab(chat);
+      }
       void publishStatus();
     });
     port.onMessage.addListener((message: FromTab) => {
@@ -277,15 +326,28 @@ export function createChatScheduler() {
       }
       if (tab.port !== port) return;
       if (message.type === 'tab:ready' && message.url.startsWith(GEMINI_PREFIX)) {
+        // A new chat acquires its permalink without changing documents.
+        const chat = tab.lease ? chats.get(tab.lease) : undefined;
+        if (chat?.port === port && chat.submitted && chat.target === GEMINI_APP && GEMINI_CONVERSATION.test(message.url)) {
+          chat.target = message.url;
+        }
         pool.update(tab, message);
         rememberQuota(message.quota, message.loggedIn);
         void publishStatus();
+      } else if (message.type === 'tab:recycle') {
+        const chat = chats.get(message.requestId);
+        if (chat?.port === port) void recycle(chat);
       } else if (message.type === 'tab:event') {
         const chat = chats.get(message.event.requestId);
-        if (!chat || chat.port !== port) return;
+        if (!chat || chat.port !== port || chat.recycling) return;
         const { event } = message;
+        if (event.type === 'ext:chat_progress' && event.stage === 'click') chat.submitted = true;
         if (event.type === 'ext:stream_delta' || event.type === 'ext:chat_progress' || event.type === 'ext:network_stats') {
-          transmit(chat.connection, event);
+          if (!chat.cancelling || event.type === 'ext:network_stats') transmit(chat.connection, event);
+        } else if (chat.cancelling) {
+          // Completion may have crossed the abort in transit.
+          if (event.type === 'ext:stream_error' && chat.submitted) void recycle(chat);
+          else cancelled(chat);
         } else {
           rememberQuota(event.quota);
           discard(chat);
@@ -295,9 +357,12 @@ export function createChatScheduler() {
     });
   });
   browser.tabs.onRemoved.addListener((tabId) => {
-    const tab = pool.remove(tabId);
+    const tab = pool.closed(tabId);
     const chat = tab?.lease ? chats.get(tab.lease) : undefined;
-    if (chat && chat.tab === tab) failClosedTab(chat);
+    if (chat && chat.tab === tab) {
+      if (chat.cancelling) cancelled(chat, 'closed');
+      else failClosedTab(chat);
+    }
     void publishStatus();
   });
 

@@ -76,6 +76,7 @@ export async function submit(
     if (editorIn() !== editor || stopButtons().length) throw editorError;
     requireQuotaAvailable(editor);
   }
+  signal.throwIfAborted();
   progress('input');
   editor.focus({ preventScroll: true });
   if (!attachments.length) writable(editor);

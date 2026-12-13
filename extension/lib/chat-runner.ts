@@ -91,10 +91,26 @@ export function createChatRunner(
     }
   }
 
-  function cancel(run: Run) {
-    if (run.controller.signal.aborted) return;
-    run.controller.abort();
-    if (run.submittedAt !== undefined && dom.isGenerating()) dom.stop();
+  // Keep the lease until the Stop control has appeared, been clicked once,
+  // and the editor has stayed idle. The worker bounds even a frozen document.
+  async function stopSubmitted(run: Run, url: string): Promise<boolean> {
+    const deadline = performance.now() + 3_000;
+    let clicked = false;
+    let idleSince: number | undefined;
+    while (active === run && performance.now() < deadline) {
+      if (url === GEMINI_APP && GEMINI_CONVERSATION.test(location.href)) url = location.href;
+      if (location.href !== url) return false;
+      if (!clicked) {
+        clicked = dom.stop();
+      } else if (!dom.isGenerating() && dom.readyEditor()) {
+        idleSince ??= performance.now();
+        if (performance.now() - idleSince >= 250) return true;
+      } else {
+        idleSince = undefined;
+      }
+      if (!await delay(100)) return false;
+    }
+    return false;
   }
 
   async function chat(run: Run, request: RunChat) {
@@ -128,8 +144,15 @@ export function createChatRunner(
         ...(quota?.reached ? { quota } : {}),
       };
     } catch (error) {
-      if (signal.aborted) terminal = { type: 'ext:request_cancelled', requestId };
-      else {
+      if (signal.aborted) {
+        if (run.submittedAt !== undefined && !await stopSubmitted(run, request.conversationUrl).catch(() => false)) {
+          reportNetwork(run, true);
+          if (active === run) active = undefined;
+          send({ type: 'tab:recycle', requestId }, run.port);
+          return;
+        }
+        terminal = { type: 'ext:request_cancelled', requestId };
+      } else {
         const failure = error instanceof dom.GeminiError ? error :
           new dom.GeminiError('gemini_ui_unavailable', 'Gemini page interaction failed.', 503);
         terminal = failure.quota?.reached ? quotaStreamError(requestId, failure.quota) : {
@@ -138,7 +161,7 @@ export function createChatRunner(
       }
     }
     reportNetwork(run, true);
-    active = undefined;
+    if (active === run) active = undefined;
     console.info('[gt2a] chat', {
       id: requestId.slice(0, 8),
       ...run.stats,
@@ -170,10 +193,13 @@ export function createChatRunner(
     start,
     get busy() { return !!active; },
     abort(requestId: string) {
-      if (active?.requestId === requestId) cancel(active);
+      if (active?.requestId === requestId) active.controller.abort();
     },
     disconnect(port: Port) {
-      if (active?.port === port) cancel(active);
+      if (active?.port === port) {
+        active.controller.abort();
+        active = undefined;
+      }
     },
   };
 }

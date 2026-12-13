@@ -268,6 +268,7 @@ func (s *Server) acquire(ctx context.Context, requestID string) (*extension, *ch
 func (s *Server) release(ext *extension, run *chatRun) {
 	s.mu.Lock()
 	delete(ext.runs, run.id)
+	delete(s.inFlightURLs, run.targetURL)
 	ext.wakeNextLocked()
 	s.mu.Unlock()
 }
@@ -283,13 +284,4 @@ func (s *Server) tryClaimURL(url string) bool {
 	}
 	s.inFlightURLs[url] = true
 	return true
-}
-
-func (s *Server) releaseURL(url string) {
-	if url == "" {
-		return
-	}
-	s.mu.Lock()
-	delete(s.inFlightURLs, url)
-	s.mu.Unlock()
 }

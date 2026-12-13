@@ -27,6 +27,7 @@ const WORKER_HEIGHT = 900;
 
 export class TabPool {
   private readonly tabs = new Map<number, PoolTab>();
+  private readonly quarantined = new Map<number, string | undefined>();
   private readonly navigations = new Map<number, Navigation>();
   private readonly pendingWindows = new Set<number>();
   private openingWindows = 0;
@@ -41,7 +42,16 @@ export class TabPool {
   }
 
   get all(): PoolTab[] {
-    return [...this.tabs.values()];
+    return [...this.tabs.values()].filter(tab => !this.quarantined.has(tab.id));
+  }
+
+  quarantine(tab: PoolTab): void {
+    this.quarantined.set(tab.id, tab.port?.sender?.documentId);
+  }
+
+  closed(tabId: number): PoolTab | undefined {
+    this.quarantined.delete(tabId);
+    return this.remove(tabId);
   }
 
   attach(port: Port, tabId: number, windowId: number): PoolTab {
@@ -50,6 +60,8 @@ export class TabPool {
       tab = { id: tabId, windowId, url: '', idleSince: Date.now() };
       this.tabs.set(tabId, tab);
     }
+    const retired = this.quarantined.get(tabId);
+    if (retired && port.sender?.documentId && retired !== port.sender.documentId) this.quarantined.delete(tabId);
     tab.windowId = windowId;
     tab.port = port;
     tab.ready = undefined;

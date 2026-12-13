@@ -25,6 +25,7 @@ func (s *Server) runChat(ctx context.Context, w http.ResponseWriter, req *chatRe
 	abort := false
 	defer func() {
 		if abort {
+			close(run.discard)
 			go s.abortAndRelease(ext, run)
 		} else {
 			s.release(ext, run)
@@ -47,9 +48,7 @@ func (s *Server) runChat(ctx context.Context, w http.ResponseWriter, req *chatRe
 		}
 		return
 	}
-	if route.targetURL != "" {
-		defer s.releaseURL(route.targetURL)
-	}
+	run.targetURL = route.targetURL
 	if ctx.Err() != nil {
 		return
 	}

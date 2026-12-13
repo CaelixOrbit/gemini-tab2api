@@ -88,8 +88,8 @@ export function isLoggedIn(): boolean {
   return !hasLoginPrompt() && !!editorIn();
 }
 
-export function isGenerating(): boolean {
-  return stopButtons().some((button) => {
+function generatingButtons() {
+  return stopButtons().filter((button) => {
     for (let element: HTMLElement | null = button; element; element = element.parentElement) {
       if (getComputedStyle(element).opacity === '0') return false;
     }
@@ -97,8 +97,15 @@ export function isGenerating(): boolean {
   });
 }
 
-export function stop(): void {
-  stopButtons()[0]?.click();
+export function isGenerating(): boolean {
+  return generatingButtons().length > 0;
+}
+
+export function stop(): boolean {
+  const button = only(generatingButtons());
+  if (!button || !enabled(button)) return false;
+  button.click();
+  return true;
 }
 
 export async function waitFor<T>(read: () => T | undefined | false, timeout: number, signal: AbortSignal, error: GeminiError): Promise<T> {

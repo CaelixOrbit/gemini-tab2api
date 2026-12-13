@@ -64,7 +64,7 @@ export type StreamError = {
 };
 export type Terminal = (StreamError
   | { type: 'ext:stream_done'; requestId: string; source: 'network'; conversationUrl?: string }
-  | { type: 'ext:request_cancelled'; requestId: string }) & { quota?: QuotaStatus };
+  | { type: 'ext:request_cancelled'; requestId: string; recycle?: 'closed' | 'failed' }) & { quota?: QuotaStatus };
 
 export function quotaStreamError(requestId: string, quota: QuotaStatus): StreamError {
   const remaining = (quota.resetAt ?? 0) - Date.now();
@@ -92,6 +92,7 @@ export type TabReady = {
   availableModels?: string[];
 };
 export type FromTab = TabReady
+  | { type: 'tab:recycle'; requestId: string }
   | { type: 'tab:wait'; id: number; ms: number; requestId?: string }
   | { type: 'tab:event'; event: TabEvent } | { type: 'tab:quota'; requestId: string; quota?: QuotaStatus };
 
