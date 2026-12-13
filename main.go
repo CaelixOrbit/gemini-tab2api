@@ -57,7 +57,7 @@ func main() {
 		log.Fatal(err)
 	}
 	if err := app.Run(ctx, dev, app.Assets{
-		Frontend: frontend, Extension: extension, Icon: desktopIcon,
+		Production: productionBuild, Frontend: frontend, Extension: extension, Icon: desktopIcon,
 		Tray: app.TrayIcons{Default: trayDefaultIcon, Ready: trayReadyIcon, Warning: trayWarningIcon, Error: trayErrorIcon},
 	}); err != nil {
 		log.Fatal(err)

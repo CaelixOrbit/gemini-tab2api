@@ -228,7 +228,9 @@ PRAGMA busy_timeout = 5000;
 - API Key 在编辑时可读取或生成草稿，常规状态轮询不返回密钥。保存成功后新请求立即使用新密钥，已通过鉴权的请求继续运行。保存失败时继续使用原密钥。
 - 开机自启保存在当前用户的系统登录项中，Windows 使用当前用户的 Run 项，macOS 使用 LaunchAgent，Linux 使用 XDG Autostart。开发与正式环境使用不同登录项，开发环境额外传递 `--dev`。开启自启需要从固定位置运行构建产物，移动程序后应重新设置。
 - Windows 和 macOS 支持托盘。`silent_start` 决定启动时是否隐藏主面板，缺少 Chromium 时仍显示安装界面。`close_to_tray` 决定关闭主面板时收起到托盘还是退出。无托盘的平台忽略这两项，关闭主面板直接退出。明确点击退出程序始终停止网关。
-- 清除浏览器数据只清理受管 Chromium 的用户目录，不删除网关配置、数据库、运行日志和 Chromium 程序文件。
+- 清除浏览器数据只清理受管 Chromium 的用户目录，不删除网关配置、数据库、运行日志和 Chromium 程序文件。检查更新仅由用户手动触发，查询 `CaelixOrbit/gemini-tab2api` 的 GitHub 最新正式 Release。开发版只展示版本信息和发布页链接。
+- 正式版检查到更高版本后，用户点击下载才调用 `StartUpdate`。后端依据已确认的标签、操作系统与架构，从同一 Release 下载 `checksums.txt` 和对应的 `.exe`、`.zip` 或 `.tar.gz`，核对 SHA-256 后暂存更新。校验值来自同一发布源，用于核对文件完整性。
+- `UpdateStatus` 返回 `state`、`percent`、`version`、`error`。状态依次为 `idle`、`downloading`、`verifying`、`ready`、`installing`，下载、校验或安装失败进入 `failed`，可重试。下载完成后必须由用户点击重启并调用 `RestartToUpdate` 才替换程序。正常退出时取消下载并清理未安装的暂存文件。已安装的更新等待网关关闭、单实例锁释放后启动。
 
 ## 6. Gateway ↔ Extension 完整通信协议与浏览器生命周期
 

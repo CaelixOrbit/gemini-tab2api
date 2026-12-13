@@ -618,6 +618,27 @@ svg { flex: none; }
   font-size: 11.5px;
 }
 
+.update-link {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.update-link:hover { background: var(--control); color: var(--text); }
+.update-link code { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.update-link span { flex: none; }
+.update-link span[data-available="true"] { color: var(--accent); font-weight: 600; }
+.update-link svg { display: none; }
+
 .setting-row, .setting-actions {
   display: flex;
   align-items: center;
@@ -681,6 +702,21 @@ svg { flex: none; }
   background: var(--panel);
   box-shadow: 0 1px 3px rgba(0, 0, 0, .12);
 }
+
+#updates { border-radius: 12px; }
+#updates:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.update-row { flex-wrap: wrap; gap: 10px; }
+.update-row .setting-actions { margin-left: auto; font-variant-numeric: tabular-nums; font-size: 12px; }
+.update-summary { display: flex; align-items: center; gap: 7px; }
+.update-summary .status-dot { width: 12px; height: 12px; }
+.update-summary .status-dot[data-tone="loading"] { border-width: 2px; }
+.update-summary .status-dot[data-tone="ready"] { width: 8px; height: 8px; }
+.update-progress { display: block; margin-top: 10px; width: 100%; height: 8px; accent-color: var(--blue); }
+.update-ready, .update-ready:hover:not(:disabled) { border-color: transparent; background: #047857; color: white; }
+.update-ready:hover:not(:disabled) { background: #065f46; }
+.release-notes { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); font-size: 12px; }
+.release-notes summary { cursor: pointer; color: var(--secondary); }
+.release-notes p { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 8px; color: var(--muted); }
 
 .danger-button { background: transparent; border-color: var(--error); color: var(--error); }
 .danger-button:hover:not(:disabled) { background: rgba(244, 63, 94, .1); color: var(--error); }
@@ -837,6 +873,9 @@ svg { flex: none; }
   .brand-name, .version, .title-text p, .chain-summary { display: none; }
   .sidebar-nav { padding: 6px; }
   .sidebar-footer { padding: 7px; }
+  .update-link { justify-content: center; }
+  .update-link code, .update-link span { display: none; }
+  .update-link svg { display: block; }
   .sidebar-nav button, .quit-button, .health-pill { justify-content: center; padding: 6px 0; }
   .sidebar-nav button > span:not(.status-dot), .quit-button span, .health-pill span:not(.status-dot) { display: none; }
   .sidebar-nav .status-dot { position: absolute; top: 6px; right: 6px; }

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"io/fs"
 	"runtime"
 	"sync"
@@ -9,6 +10,7 @@ import (
 	"github.com/CaelixOrbit/gemini-tab2api/internal/browser"
 	"github.com/CaelixOrbit/gemini-tab2api/internal/desktop"
 	"github.com/CaelixOrbit/gemini-tab2api/internal/env"
+	"github.com/CaelixOrbit/gemini-tab2api/internal/upgrade"
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
 )
@@ -20,22 +22,23 @@ const (
 )
 
 type Assets struct {
-	Frontend  fs.FS
-	Extension fs.FS
-	Icon      []byte
-	Tray      TrayIcons
+	Production bool
+	Frontend   fs.FS
+	Extension  fs.FS
+	Icon       []byte
+	Tray       TrayIcons
 }
 
 func Run(ctx context.Context, dev bool, assets Assets) error {
+	if assets.Production && !dev {
+		upgrade.Cleanup()
+	}
 	mode := env.ModeProd
 	if dev {
 		mode = env.ModeDev
 	}
 	session := desktop.NewSession(mode, Version, browserWindowControls, traySupported)
 	e, cfg, lock, setupErr := prepareRuntime(dev)
-	if lock != nil {
-		defer lock.Release()
-	}
 	hidden := false
 	if setupErr == nil {
 		session.Configure(e.ConfigPath, cfg)
@@ -47,14 +50,27 @@ func Run(ctx context.Context, dev bool, assets Assets) error {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if assets.Production && !dev && setupErr == nil && lock != nil {
+		session.EnableUpdates(ctx)
+	}
 
 	var startGateway sync.Once
 	gatewayDone := make(chan struct{})
-	shutdown := func() {
+	// Native termination may not return from app.Run. Finalize exactly once,
+	// and never start the replacement while we still own the gateway or lock.
+	var restartErr error
+	shutdown := sync.OnceFunc(func() {
 		cancel()
 		startGateway.Do(func() { close(gatewayDone) })
 		<-gatewayDone
-	}
+		installed := session.FinishUpdates()
+		if lock != nil {
+			restartErr = lock.Release()
+		}
+		if installed != nil && restartErr == nil {
+			restartErr = installed.Restart()
+		}
+	})
 
 	app := application.New(application.Options{
 		Name: appName,
@@ -125,5 +141,5 @@ func Run(ctx context.Context, dev bool, assets Assets) error {
 
 	err := app.Run()
 	shutdown()
-	return err
+	return errors.Join(err, restartErr)
 }

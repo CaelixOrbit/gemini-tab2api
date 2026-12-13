@@ -1,13 +1,16 @@
 import { APIKeyField } from "../components/APIKeyField";
 import { Card, CopyButton, Readout } from "../components/Controls";
+import { UpdateCard } from "../components/UpdateCard";
+import type { UpdateState } from "../hooks/useUpdate";
 import type { Actions, DesktopStatus } from "../types";
 
 interface Props {
   status: DesktopStatus;
   actions: Actions;
+  update: UpdateState;
 }
 
-function StartupSettings({ status, actions }: Props) {
+function StartupSettings({ status, actions }: Pick<Props, "status" | "actions">) {
   const disabled = !status.mode || actions.busy || actions.unavailable;
   const tray = status.traySupported;
   const switches = [
@@ -43,7 +46,7 @@ function StartupSettings({ status, actions }: Props) {
   );
 }
 
-export function SettingsPage({ status, actions }: Props) {
+export function SettingsPage({ status, actions, update }: Props) {
   return (
     <>
       <Card title="API 接入配置" detail="将地址与密钥填入支持 OpenAI Chat Completions 的客户端">
@@ -55,6 +58,7 @@ export function SettingsPage({ status, actions }: Props) {
         </div>
       </Card>
       <StartupSettings status={status} actions={actions} />
+      <UpdateCard update={update} />
     </>
   );
 }

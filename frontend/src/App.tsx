@@ -2,6 +2,7 @@ import { useState } from "react";
 import { ChromiumInstaller } from "./components/ChromiumInstaller";
 import { BrowserButton, StatusDot } from "./components/Controls";
 import { BrandLogo, Icon } from "./components/DesktopIcons";
+import { useUpdate } from "./hooks/useUpdate";
 import { useDesktop } from "./hooks/useDesktop";
 import { useTheme } from "./hooks/useTheme";
 import { BrowserPage } from "./pages/BrowserPage";
@@ -15,7 +16,7 @@ const routes = {
   overview: { label: "概览", description: "查看本地网关、浏览器扩展与 Gemini 登录状态", icon: "activity" },
   browser: { label: "浏览器与扩展", description: "查看 Chromium 运行状态与扩展目录", icon: "globe" },
   logs: { label: "运行日志", description: "最近 500 条记录，点击展开详情", icon: "logs" },
-  settings: { label: "接入与设置", description: "复制 API 接入信息，查看窗口后台行为", icon: "settings" },
+  settings: { label: "接入与设置", description: "管理密钥、窗口行为与应用更新", icon: "settings" },
 } as const;
 
 type Route = keyof typeof routes;
@@ -28,9 +29,16 @@ export default function App() {
   const stages = linkStages(status, unavailable);
   const health = overallHealth(status, unavailable);
   const activeRoute = routes[route];
-  const version = status.version && status.version !== "dev"
-    ? (status.version.startsWith("v") ? status.version : "v" + status.version)
-    : "";
+  const update = useUpdate(status.version, status.mode);
+  function showUpdates() {
+    setRoute("settings");
+    requestAnimationFrame(() => {
+      const card = document.getElementById("updates");
+      card?.focus({ preventScroll: true });
+      card?.scrollIntoView({ block: "nearest" });
+    });
+  }
+
   const themeLabel = theme === "dark" ? "切换到浅色" : "切换到深色";
   const closeLabel = status.closeToTray ? "收起到托盘" : "退出程序";
 
@@ -40,7 +48,7 @@ export default function App() {
         <div className="brandbar">
           <BrandLogo />
           <span className="brand-name">Tab2API</span>
-          {(version || status.mode === "dev") && <span className="version" title={version || "开发环境"}>{version || "开发"}</span>}
+          {status.mode === "dev" && <span className="version">开发</span>}
         </div>
         <nav className="sidebar-nav" aria-label="主导航">
           {(Object.keys(routes) as Route[]).map((id) => {
@@ -62,6 +70,11 @@ export default function App() {
           <button type="button" className="quit-button" disabled={busy} title="退出程序" aria-label="退出程序" onClick={quit}>
             <Icon name="power" size={14} />
             <span>退出程序</span>
+          </button>
+          <button type="button" className="update-link" onClick={showUpdates} title="前往版本与更新" aria-label="前往版本与更新">
+            <code>{update.current || "开发版"}</code>
+            <span data-available={update.available}>{update.label}</span>
+            <Icon name="refresh" size={14} />
           </button>
         </footer>
       </aside>
@@ -92,7 +105,7 @@ export default function App() {
           {route === "overview" && <OverviewPage status={status} actions={actions} stages={stages} openSettings={() => setRoute("settings")} />}
           {route === "browser" && <BrowserPage status={status} actions={actions} extension={stages.extension} />}
           {route === "logs" && <LogsPage />}
-          {route === "settings" && <SettingsPage status={status} actions={actions} />}
+          {route === "settings" && <SettingsPage status={status} actions={actions} update={update} />}
         </main>
       </div>
     </div>

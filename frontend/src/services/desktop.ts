@@ -1,5 +1,5 @@
 import { Call, Window } from "@wailsio/runtime";
-import type { CopyTarget, DesktopStatus, LogEntry } from "../types";
+import type { CopyTarget, DesktopStatus, LogEntry, Release, UpdateStatus } from "../types";
 
 const desktopService = "github.com/CaelixOrbit/gemini-tab2api/internal/desktop.Service.";
 
@@ -37,5 +37,10 @@ export const desktop = {
   getAPIKey: (): Promise<string> => invoke("GetAPIKey"),
   generateAPIKey: (): Promise<string> => invoke("GenerateAPIKey"),
   saveAPIKey: (key: string) => invoke("SaveAPIKey", key),
+  checkUpdate: (): Promise<Release> => invoke("CheckUpdate"),
+  startUpdate: () => invoke("StartUpdate"),
+  updateStatus: (): Promise<UpdateStatus> => invoke("UpdateStatus"),
+  restartToUpdate: () => invoke("RestartToUpdate"),
+  openRelease: () => invoke("OpenRelease"),
   clearBrowserProfile: () => invoke("ClearBrowserProfile"),
 };

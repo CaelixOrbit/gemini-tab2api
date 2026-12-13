@@ -34,6 +34,7 @@ type Status struct {
 
 // Session shares the running gateway with the desktop controls.
 type Session struct {
+	updates        updateManager
 	mu             sync.Mutex
 	status         Status
 	server         *gateway.Server

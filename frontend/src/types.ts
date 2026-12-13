@@ -5,6 +5,20 @@ export type Tone = "ready" | "loading" | "warning" | "error" | "muted";
 export type Stage = { text: string; tone: Tone };
 export type CopyTarget = "address" | "key" | "extension";
 
+export interface Release {
+  version: string;
+  available: boolean;
+  notes: string;
+  url: string;
+}
+
+export interface UpdateStatus {
+  state: "idle" | "downloading" | "verifying" | "ready" | "installing" | "failed";
+  version: string;
+  percent: number;
+  error: string;
+}
+
 export interface DesktopStatus {
   state: ConnectionState;
   mode: "" | "prod" | "dev";
