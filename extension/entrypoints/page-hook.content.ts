@@ -89,16 +89,17 @@ export default defineContentScript({
               splitSurrogate = /[\uD800-\uDBFF]$/.test(chunk);
             }
           }
-          if (chunk) {
-            for (const text of decoder.push(chunk)) {
-              post({ ...base, phase: 'snapshot', text });
-              snapshots++;
-            }
-          }
+          const texts = chunk ? decoder.push(chunk) : [];
           const now = performance.now();
-          if (now - lastReport >= 250) {
+          // The run can complete before stream end. Publish this batch's totals
+          // before its snapshots, even inside the normal stats throttle window.
+          if (texts.length || now - lastReport >= 250) {
             post({ ...base, phase: 'stats', totals: totals() });
             lastReport = now;
+          }
+          for (const text of texts) {
+            post({ ...base, phase: 'snapshot', text });
+            snapshots++;
           }
         },
         end(reason, httpStatus, skipReason) {
@@ -134,55 +135,91 @@ export default defineContentScript({
     const xhr = XMLHttpRequest.prototype;
     const open = xhr.open;
     const send = xhr.send;
-    const requests = new WeakMap<XMLHttpRequest, { skipped?: SkippedRpc; cancel?: () => void }>();
+    const abort = xhr.abort;
+    type Observation = { read(): void; finish(reason: EndReason): void };
+    type RequestState = { skipped?: SkippedRpc; observation?: Observation };
+    const requests = new WeakMap<XMLHttpRequest, RequestState>();
     xhr.open = function (method, url, ...rest: [boolean?, (string | null)?, (string | null)?]) {
-      Reflect.apply(open, this, [method, url, ...rest]);
-      requests.get(this)?.cancel?.();
-      if (method.toUpperCase() === 'GET' && processSessionUrl(url)) requests.set(this, {});
+      const previous = requests.get(this);
+      previous?.observation?.read();
+      // open() resets the previous response and may synchronously dispatch
+      // OPENED, whose handler can call send() on the new request immediately.
+      if (typeof method === 'string' && method.toUpperCase() === 'GET' && processSessionUrl(url)) requests.set(this, {});
       else {
         const skipped = skippedRpc(method, url);
         if (skipped) requests.set(this, { skipped });
         else requests.delete(this);
       }
+      try {
+        Reflect.apply(open, this, [method, url, ...rest]);
+      } catch (error) {
+        if (previous) requests.set(this, previous);
+        else requests.delete(this);
+        throw error;
+      }
+      previous?.observation?.finish('abort');
+    };
+    xhr.abort = function (...args: Parameters<typeof abort>) {
+      // An earlier page listener may call abort before our readystatechange
+      // handler. Drain now, then let native events finish the old observation.
+      // Never look up the request after abort: a handler may have reopened it.
+      requests.get(this)?.observation?.read();
+      return Reflect.apply(abort, this, args);
     };
     xhr.send = function (...args: Parameters<typeof send>) {
       const request = requests.get(this);
-      if (!request || request.skipped || request.cancel) {
+      if (!request || request.skipped || request.observation || this.readyState !== XMLHttpRequest.OPENED) {
         const result = Reflect.apply(send, this, args);
         if (request?.skipped) console.info('[gt2a:hook] skipped', { transport: 'xhr', ...request.skipped });
         return result;
       }
       const capture = track('xhr');
       let offset = 0;
+      let status: number | undefined;
       let skipReason: SkipReason | undefined;
       const read = () => {
-        if (!isSuccess(this.status)) return;
-        if (this.responseType !== '' && this.responseType !== 'text') {
-          skipReason = 'nonTextResponseType';
-          return;
+        if (requests.get(this) !== request || request.observation?.read !== read) return;
+        try {
+          // abort() clears status and responseText before dispatching abort.
+          if (this.status) status = this.status;
+          if (this.readyState < XMLHttpRequest.LOADING || !isSuccess(this.status)) return;
+          if (this.responseType !== '' && this.responseType !== 'text') {
+            skipReason = 'nonTextResponseType';
+            return;
+          }
+          if (this.responseURL && !processSessionUrl(this.responseURL)) {
+            skipReason = 'urlMismatch';
+            return;
+          }
+          const text = this.responseText;
+          if (text.length <= offset) return;
+          const chunk = text.slice(offset);
+          offset = text.length;
+          capture.push(chunk);
+        } catch {
+          // An unreadable response must not interfere with native XHR or reuse.
         }
-        if (this.responseURL && !processSessionUrl(this.responseURL)) {
-          skipReason = 'urlMismatch';
-          return;
-        }
-        const text = this.responseText;
-        capture.push(text.slice(offset));
-        offset = text.length;
-      };
-      const finish = (reason: EndReason) => {
-        this.removeEventListener('progress', read);
-        for (const event of ends) this.removeEventListener(event, end);
-        request.cancel = undefined;
-        capture.end(reason, this.status || undefined, skipReason);
       };
       const ends = ['load', 'error', 'abort', 'timeout'] as const;
+      const finish = (reason: EndReason) => {
+        if (request.observation?.read !== read) return;
+        request.observation = undefined;
+        this.removeEventListener('readystatechange', read, true);
+        this.removeEventListener('progress', read, true);
+        for (const event of ends) this.removeEventListener(event, end, true);
+        capture.end(reason, status, skipReason);
+      };
       const end = (event: Event) => {
-        if (event.type === 'load') read();
+        if (requests.get(this) !== request) return;
+        if (this.readyState !== XMLHttpRequest.DONE && this.readyState !== XMLHttpRequest.UNSENT) return;
+        read();
         finish(event.type as EndReason);
       };
-      request.cancel = () => finish('abort');
-      this.addEventListener('progress', read);
-      for (const event of ends) this.addEventListener(event, end);
+      request.observation = { read, finish };
+      // Capture at the target before page handlers can consume and abort the stream.
+      this.addEventListener('readystatechange', read, true);
+      this.addEventListener('progress', read, true);
+      for (const event of ends) this.addEventListener(event, end, true);
       try {
         return Reflect.apply(send, this, args);
       } catch (error) {
