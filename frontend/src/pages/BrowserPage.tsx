@@ -1,4 +1,5 @@
 import { BrowserButton, Card, CopyButton, Readout, StatusDot } from "../components/Controls";
+import { ClearProfile } from "../components/ClearProfile";
 import { ChromiumLogo } from "../components/DesktopIcons";
 import { restartBrowserHint } from "../status";
 import type { Actions, DesktopStatus, Stage } from "../types";
@@ -36,6 +37,7 @@ export function BrowserPage({ status, actions, extension }: { status: DesktopSta
           : "Chromium 启动时会自动加载扩展。首次使用时，请在 Gemini 网页登录 Google 账号。"}
         </p>
       </Card>
+      <ClearProfile disabled={actions.busy || actions.unavailable || !status.address || !status.browserAvailable} />
     </>
   );
 }

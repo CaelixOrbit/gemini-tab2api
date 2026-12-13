@@ -40,13 +40,14 @@ type Session struct {
 	browser        *browser.ManagedBrowser
 	config         storage.Config
 	configPath     string
+	profileClear   chan chan error
 	hideWhenReady  bool
 	installRequest chan struct{}
 	journal        *logs.Store
 }
 
 func NewSession(mode, version string, browserWindowControls, traySupported bool) *Session {
-	return &Session{status: Status{
+	return &Session{profileClear: make(chan chan error), status: Status{
 		State:                 "starting",
 		Mode:                  mode,
 		Version:               version,

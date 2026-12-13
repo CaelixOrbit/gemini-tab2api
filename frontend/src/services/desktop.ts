@@ -37,4 +37,5 @@ export const desktop = {
   getAPIKey: (): Promise<string> => invoke("GetAPIKey"),
   generateAPIKey: (): Promise<string> => invoke("GenerateAPIKey"),
   saveAPIKey: (key: string) => invoke("SaveAPIKey", key),
+  clearBrowserProfile: () => invoke("ClearBrowserProfile"),
 };

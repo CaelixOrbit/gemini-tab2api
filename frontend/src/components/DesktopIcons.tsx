@@ -5,6 +5,7 @@ const paths = {
   eyeOff: <path d="m3 3 18 18M9.5 5.4Q10.8 5 12 5c6.5 0 10 7 10 7s-1 2-3 3.8M6 6.8C3.2 8.9 2 12 2 12s3.5 7 10 7c1.5 0 3-.4 4.4-1.1M9.9 9.9a3 3 0 0 0 4.2 4.2" />,
   pencil: <path d="m14 6 4 4m-15 11 5-1L21 7a2.8 2.8 0 0 0-4-4L4 16l-1 5Z" />,
   shuffle: <path d="M3 6h3c5 0 7 12 12 12h3m-3-3 3 3-3 3M3 18h3c1.5 0 3-1.5 4-3m4-6c1-1.5 2.5-3 4-3h3m-3-3 3 3-3 3" />,
+  trash: <path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15m-9 4v7m4-7v7" />,
   activity: <path d="M22 12h-4l-3 8L9 4l-3 8H2" />,
   globe: <><circle cx="12" cy="12" r="10" /><path d="M2 12h20M12 2a15 15 0 0 1 0 20 15 15 0 0 1 0-20Z" /></>,
   logs: <><rect x="4" y="3" width="16" height="18" rx="2" /><path d="M8 8h8M8 12h8M8 16h5" /></>,

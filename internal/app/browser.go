@@ -29,7 +29,26 @@ func superviseBrowser(ctx context.Context, executable string, e env.Env, server 
 			started := time.Now()
 			session.BrowserStarted(managed)
 			journal.Record(logs.Info, "gateway.managed_browser_started", "Chromium 已启动，正在连接扩展", logs.Details{"browser": "chromium"})
-			waitForBrowserExit(ctx, managed, server, session)
+			clear := waitForBrowserExit(ctx, managed, server, session)
+			if clear != nil {
+				// A single owner closes the old process, removes its profile and
+				// starts the replacement. No other launch can race this operation.
+				session.BrowserRestarting("")
+				server.NotifyBrowserStopped()
+				if err := managed.Close(); err != nil {
+					clear <- fmt.Errorf("无法停止 Chromium，未清除登录数据：%w", err)
+					return err
+				}
+				err := clearStoppedProfile(ctx, managed, e)
+				if err != nil {
+					journal.Record(logs.Error, "app.profile_clear_failed", "清除浏览器登录数据失败", nil)
+				} else {
+					journal.Record(logs.Info, "app.profile_cleared", "已清除受管浏览器数据，正在重新启动 Chromium", nil)
+				}
+				clear <- err
+				delay = time.Second
+				continue
+			}
 			if ctx.Err() != nil {
 				err := managed.Close()
 				if err == nil {
@@ -68,7 +87,7 @@ func superviseBrowser(ctx context.Context, executable string, e env.Env, server 
 	return nil
 }
 
-func waitForBrowserExit(ctx context.Context, managed *browser.ManagedBrowser, server *gateway.Server, session *desktop.Session) {
+func waitForBrowserExit(ctx context.Context, managed *browser.ManagedBrowser, server *gateway.Server, session *desktop.Session) chan error {
 	var checkLogin <-chan time.Time
 	var ticker *time.Ticker
 	if browserWindowControls {
@@ -79,9 +98,11 @@ func waitForBrowserExit(ctx context.Context, managed *browser.ManagedBrowser, se
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		case <-managed.Done():
-			return
+			return nil
+		case result := <-session.ProfileClearRequests():
+			return result
 		case <-checkLogin:
 			_, resumable, access := server.ExtensionStatus()
 			if access == "ready" && resumable && session.BrowserReady() {
