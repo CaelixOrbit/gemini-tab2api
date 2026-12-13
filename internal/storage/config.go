@@ -52,11 +52,11 @@ func LoadOrCreateConfig(e env.Env) (Config, error) {
 	if cfg.APIKey != "" {
 		return cfg, nil
 	}
-	key, err := randomHex(24)
+	key, err := GenerateAPIKey()
 	if err != nil {
 		return Config{}, err
 	}
-	cfg.APIKey = "gt2a_" + key
+	cfg.APIKey = key
 	if err := cfg.Save(e.ConfigPath); err != nil {
 		return Config{}, err
 	}
@@ -65,6 +65,14 @@ func LoadOrCreateConfig(e env.Env) (Config, error) {
 
 func (cfg Config) Save(path string) error {
 	return writeJSON(path, cfg)
+}
+
+func GenerateAPIKey() (string, error) {
+	key, err := randomHex(24)
+	if err != nil {
+		return "", err
+	}
+	return "gt2a_" + key, nil
 }
 
 func randomHex(n int) (string, error) {

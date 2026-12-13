@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"errors"
+	"strings"
 
 	"github.com/CaelixOrbit/gemini-tab2api/internal/storage"
 )
@@ -47,5 +48,39 @@ func (s *Service) saveWindowSettings(change func(*storage.Config)) error {
 	session.config = cfg
 	session.status.SilentStart = cfg.SilentStart
 	session.status.CloseToTray = cfg.CloseToTray
+	return nil
+}
+
+func (s *Service) GetAPIKey() string {
+	s.session.mu.Lock()
+	defer s.session.mu.Unlock()
+	return s.session.config.APIKey
+}
+
+func (s *Service) GenerateAPIKey() (string, error) {
+	return storage.GenerateAPIKey()
+}
+
+func (s *Service) SaveAPIKey(key string) error {
+	key = strings.TrimSpace(key)
+	if strings.IndexFunc(key, func(r rune) bool { return r < 33 || r > 126 }) >= 0 {
+		return errors.New("API Key 只支持不含空格的可打印 ASCII 字符")
+	}
+	if key == "" {
+		return errors.New("API Key 不能为空")
+	}
+	session := s.session
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.server == nil {
+		return errors.New("网关尚未启动")
+	}
+	cfg := session.config
+	cfg.APIKey = key
+	if cfg.Save(session.configPath) != nil {
+		return errors.New("无法保存 API Key")
+	}
+	session.server.SetAPIKey(key)
+	session.config = cfg
 	return nil
 }

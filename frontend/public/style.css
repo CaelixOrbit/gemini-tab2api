@@ -630,6 +630,12 @@ svg { flex: none; }
 .setting-row p, .setting-note { color: var(--muted); font-size: 11.5px; }
 .setting-row h3 + p { margin-top: 3px; }
 .setting-actions { justify-content: flex-end; flex-wrap: wrap; }
+.setting-note { margin-top: 6px; }
+.setting-note[data-warn="true"] { color: var(--warning); }
+.setting-note[role="status"] { color: var(--ready); }
+.setting-note[role="alert"] { color: var(--error); }
+.readout input:not([readonly]) { border-color: var(--accent); }
+.readout input:focus-visible { outline: 2px solid var(--loading-dot); outline-offset: 1px; }
 .setting-switch {
   flex: none;
   width: 34px;

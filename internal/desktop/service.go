@@ -294,10 +294,7 @@ func (s *Service) CopyAddress() error {
 }
 
 func (s *Service) CopyAPIKey() error {
-	s.session.mu.Lock()
-	apiKey := s.session.config.APIKey
-	s.session.mu.Unlock()
-	return s.copy(apiKey)
+	return s.copy(s.GetAPIKey())
 }
 
 func (s *Service) CopyExtensionPath() error {

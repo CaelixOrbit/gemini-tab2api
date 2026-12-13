@@ -34,4 +34,7 @@ export const desktop = {
   autoStart: (value: boolean) => invoke("SetAutoStart", value),
   silentStart: (value: boolean) => invoke("SetSilentStart", value),
   closeToTray: (value: boolean) => invoke("SetCloseToTray", value),
+  getAPIKey: (): Promise<string> => invoke("GetAPIKey"),
+  generateAPIKey: (): Promise<string> => invoke("GenerateAPIKey"),
+  saveAPIKey: (key: string) => invoke("SaveAPIKey", key),
 };

@@ -78,11 +78,21 @@ func writeJSON(w http.ResponseWriter, status int, value any) error {
 	return json.NewEncoder(w).Encode(value)
 }
 
+// SetAPIKey changes authentication for subsequent requests only.
+func (s *Server) SetAPIKey(key string) {
+	s.mu.Lock()
+	s.opts.APIKey = key
+	s.mu.Unlock()
+}
+
 func (s *Server) authenticate(route, method string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
-		if !ok || !strings.EqualFold(scheme, "Bearer") || s.opts.APIKey == "" ||
-			subtle.ConstantTimeCompare([]byte(token), []byte(s.opts.APIKey)) != 1 {
+		s.mu.Lock()
+		key := s.opts.APIKey
+		s.mu.Unlock()
+		if !ok || !strings.EqualFold(scheme, "Bearer") || key == "" ||
+			subtle.ConstantTimeCompare([]byte(token), []byte(key)) != 1 {
 			s.opts.Logger.Record(logs.Warn, "gateway.http_rejected", "API 密钥无效，请检查客户端配置", logs.Details{"route": route, "error_code": "invalid_api_key", "status": 401})
 			newAPIError(http.StatusUnauthorized, "invalid_api_key", "A valid Bearer API key is required.").write(w)
 			return

@@ -1,4 +1,4 @@
-import { maskedKey } from "../status";
+import { APIKeyField } from "../components/APIKeyField";
 import { Card, CopyButton, Readout } from "../components/Controls";
 import type { Actions, DesktopStatus } from "../types";
 
@@ -46,14 +46,12 @@ function StartupSettings({ status, actions }: Props) {
 export function SettingsPage({ status, actions }: Props) {
   return (
     <>
-      <Card title="API 配置" detail="将地址与密钥填入支持 OpenAI Chat Completions 的客户端">
+      <Card title="API 接入配置" detail="将地址与密钥填入支持 OpenAI Chat Completions 的客户端">
         <div className="settings-fields">
           <Readout id="api-address" label="API 地址" value={status.address} placeholder="等待网关启动">
             <CopyButton target="address" enabled={Boolean(status.address)} actions={actions} />
           </Readout>
-          <Readout id="api-key" label="API Key" value={status.address ? maskedKey : ""} placeholder="等待网关启动">
-            <CopyButton target="key" enabled={Boolean(status.address)} actions={actions} />
-          </Readout>
+          <APIKeyField enabled={Boolean(status.address)} actions={actions} />
         </div>
       </Card>
       <StartupSettings status={status} actions={actions} />
