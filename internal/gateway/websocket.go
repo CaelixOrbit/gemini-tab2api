@@ -10,6 +10,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/CaelixOrbit/gemini-tab2api/internal/logs"
 	"github.com/coder/websocket"
 )
 
@@ -42,7 +43,7 @@ type extension struct {
 
 func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 	reject := func(reason string) {
-		s.opts.Logger.Printf("gateway event=extension_rejected reason=%s", reason)
+		s.opts.Logger.Record(logs.Warn, "gateway.extension_rejected", "浏览器扩展连接未通过验证", logs.Details{"reason": reason})
 	}
 	origins := r.Header.Values("Origin")
 	if s.opts.ExtensionOrigin == "" || len(origins) != 1 || origins[0] != s.opts.ExtensionOrigin {
@@ -114,7 +115,7 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		s.disconnect(ext)
 		if disconnectReason != "" {
-			s.opts.Logger.Printf("gateway event=extension_disconnected connection_id=%s reason=%s", ext.id, disconnectReason)
+			s.opts.Logger.Record(logs.Warn, "gateway.extension_disconnected", "浏览器扩展已断开连接", logs.Details{"connection_id": ext.id, "reason": disconnectReason})
 		}
 	}()
 
@@ -143,7 +144,11 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 	go s.heartbeat(ext)
 	first := false
 	s.paired.Do(func() { first = true })
-	s.opts.Logger.Printf("gateway event=extension_connected connection_id=%s reconnect=%t replaced=%t resume=%t", ext.id, !first, replaced, resumable)
+	message := "浏览器扩展已连接"
+	if !first {
+		message = "浏览器扩展已重新连接"
+	}
+	s.opts.Logger.Record(logs.Info, "gateway.extension_connected", message, logs.Details{"connection_id": ext.id, "reconnect": !first, "replaced": replaced, "resume": resumable})
 
 	disconnectReason = s.readMessages(ext)
 }
@@ -211,7 +216,7 @@ func (s *Server) heartbeat(ext *extension) {
 			if left <= 0 {
 				_ = ext.conn.CloseNow()
 				if expired {
-					s.opts.Logger.Printf("gateway event=extension_disconnected connection_id=%s reason=heartbeat_timeout", ext.id)
+					s.opts.Logger.Record(logs.Warn, "gateway.extension_disconnected", "浏览器扩展长时间未响应，连接已断开", logs.Details{"connection_id": ext.id, "reason": "heartbeat_timeout"})
 				}
 				return
 			}
@@ -228,7 +233,7 @@ func (s *Server) heartbeat(ext *extension) {
 				alreadyDisconnected := ext.ctx.Err() != nil
 				s.disconnect(ext)
 				if !alreadyDisconnected {
-					s.opts.Logger.Printf("gateway event=extension_disconnected connection_id=%s reason=ping_write_failed", ext.id)
+					s.opts.Logger.Record(logs.Warn, "gateway.extension_disconnected", "无法向扩展发送心跳，连接已断开", logs.Details{"connection_id": ext.id, "reason": "ping_write_failed"})
 				}
 				return
 			}

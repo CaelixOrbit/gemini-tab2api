@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/CaelixOrbit/gemini-tab2api/internal/logs"
 )
 
 const (
@@ -81,12 +83,12 @@ func (s *Server) authenticate(route, method string, next http.HandlerFunc) http.
 		scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 		if !ok || !strings.EqualFold(scheme, "Bearer") || s.opts.APIKey == "" ||
 			subtle.ConstantTimeCompare([]byte(token), []byte(s.opts.APIKey)) != 1 {
-			s.opts.Logger.Printf("gateway event=http_rejected route=%s error_code=invalid_api_key status=401", route)
+			s.opts.Logger.Record(logs.Warn, "gateway.http_rejected", "API 密钥无效，请检查客户端配置", logs.Details{"route": route, "error_code": "invalid_api_key", "status": 401})
 			newAPIError(http.StatusUnauthorized, "invalid_api_key", "A valid Bearer API key is required.").write(w)
 			return
 		}
 		if r.Method != method {
-			s.opts.Logger.Printf("gateway event=http_rejected route=%s error_code=method_not_allowed status=405", route)
+			s.opts.Logger.Record(logs.Warn, "gateway.http_rejected", "接口不支持当前请求方法", logs.Details{"route": route, "error_code": "method_not_allowed", "status": 405})
 			w.Header().Set("Allow", method)
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 			return
@@ -210,6 +212,11 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if slices.Contains(defaultModels, model) {
 		diagnostic.model = model
 	}
+	message := "收到对话请求，使用扩展提供的模型"
+	if diagnostic.model != "extension_model" {
+		message = "收到对话请求，使用模型 " + diagnostic.model
+	}
+	s.opts.Logger.Record(logs.Info, "gateway.chat_received", message, logs.Details{"request_id": diagnostic.requestID, "model": diagnostic.model, "stream": req.Stream})
 	effort := req.ReasoningEffort
 	if effort == "" {
 		effort = s.opts.DefaultEffort

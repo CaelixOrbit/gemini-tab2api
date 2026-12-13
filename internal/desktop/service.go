@@ -80,14 +80,14 @@ func (s *Session) EnsureChromium(ctx context.Context, dataDir string) (string, e
 		case <-request:
 		}
 
-		s.journal.Logger.Print("app event=chromium_install_started")
+		s.journal.Record(logs.Info, "app.chromium_install_started", "开始安装 Chromium", nil)
 		err = browser.InstallChromium(ctx, dataDir, func(percent int) {
 			s.mu.Lock()
 			s.status.ChromiumProgress = percent
 			s.mu.Unlock()
 		})
 		if ctx.Err() != nil {
-			s.journal.Logger.Print("app event=chromium_install_cancelled")
+			s.journal.Record(logs.Warn, "app.chromium_install_cancelled", "已取消安装 Chromium", nil)
 			return "", ctx.Err()
 		}
 		if err == nil {
@@ -97,10 +97,10 @@ func (s *Session) EnsureChromium(ctx context.Context, dataDir string) (string, e
 			}
 		}
 		if err != nil {
-			s.journal.Logger.Print("app event=chromium_install_failed")
+			s.journal.Record(logs.Error, "app.chromium_install_failed", "Chromium 安装失败，请检查安装提示后重试", nil)
 			continue
 		}
-		s.journal.Logger.Print("app event=chromium_install_completed")
+		s.journal.Record(logs.Info, "app.chromium_install_completed", "Chromium 安装完成", nil)
 		s.mu.Lock()
 		s.status.ChromiumInstall = ""
 		s.mu.Unlock()

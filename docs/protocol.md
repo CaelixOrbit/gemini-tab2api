@@ -304,8 +304,8 @@ stopped ──(启动登录/配置)──► login_visible ──(检测到 acce
 
 ### 7.3 本地诊断日志
 
-- 每个环境使用独立的 `GeminiTab2API/<模式>/logs/` 目录。`gateway.log` 最多写入 5 MiB，轮转后保留 `gateway.1.log` 和 `gateway.2.log` 两份备份。无法创建或写入文件时，服务仍继续运行，当前进程可查询内存记录。
-- 控制面板调用 `RecentLogs()` 获取包含上次运行在内的最近 500 条记录，按写入时间从旧到新排列。每条记录包含 RFC 3339 格式的 `time`、级别 `level`（`INFO`、`WARN`、`ERROR`）与事件文本 `message`。`OpenLogDir()` 仅打开当前环境的日志目录，不接收路径。
-- 记录 `app event=...` 与 `gateway event=...` 事件，包括启动、安装 Chromium、网关运行和退出。启动失败只记录失败阶段，不保存原始错误文本或 HTTP 服务内部异常。
-- 用网关生成的 `request_id` 关联排队、扩展任务和 `event=chat_end`；客户端自动重试会有新的 ID。终态记录路由结果、阶段、耗时和 `outcome`。错误写出前记录 `error_code`；`status` 表示逻辑 API 状态，`sse_started=true` 时 HTTP 状态可能已是 200，不能据此判定成功。`checkpoint` 区分 `not_attempted`（未进入保存或无回调）、`saved`、`skipped_no_url`（缺少精确 URL）和 `failed`。
+- 每个环境使用独立的 `GeminiTab2API/<模式>/logs/` 目录。`gateway.jsonl` 按 JSON Lines 格式写入，每行一个事件，最多写入 5 MiB，轮转后保留 `gateway.1.jsonl` 和 `gateway.2.jsonl` 两份备份。旧的纯文本日志保持原样，不参与写入或读取。无法创建或写入文件时，服务仍继续运行，当前进程可查询内存记录。
+- 控制面板调用 `RecentLogs()` 获取包含上次运行在内的最近 500 条记录，按写入时间从旧到新排列。每条记录包含 RFC 3339 格式的 `time`（最高纳秒精度）、级别 `level`（`INFO`、`WARN`、`ERROR`）、事件名 `event`、中文摘要 `message` 和技术详情 `details`。详情以蛇形命名字段保存字符串、数字和布尔值。`OpenLogDir()` 仅打开当前环境的日志目录，不接收路径。
+- 记录 `app.*` 与 `gateway.*` 事件，包括启动、安装 Chromium、网关运行和退出。启动失败只记录失败阶段，不保存原始错误文本或 HTTP 服务内部异常。`gateway.started` 记录实际监听端口。`gateway.chat_received` 记录通过校验的内置模型名，扩展提供的其他模型统一记为 `extension_model`。额度耗尽和恢复只在状态变化时记录。
+- 用网关生成的 `request_id` 关联排队、扩展任务和 `gateway.chat_end`；客户端自动重试会有新的 ID。终态记录路由结果、阶段、耗时和 `outcome`。错误写出前记录 `error_code`；`status` 表示逻辑 API 状态，`sse_started=true` 时 HTTP 状态可能已是 200，不能据此判定成功。`checkpoint` 区分 `not_attempted`（未进入保存或无回调）、`saved`、`skipped_no_url`（缺少精确 URL）和 `failed`。
 - 扩展事件只记录握手结果、访问状态变化、断开和取消收敛等，不记每次心跳或流式增量。扩展错误只记录受控错误码，已知码与固定消息完全匹配时附上固定诊断标签；网关工具解析错误保留固定理由。不写入请求或回复正文、凭据、工具参数、附件信息明文或完整会话 URL；`request_log` 仍为后续设计。

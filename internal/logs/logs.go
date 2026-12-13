@@ -3,31 +3,37 @@ package logs
 
 import (
 	"bytes"
-	"log"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 )
 
 const (
+	Info  = "INFO"
+	Warn  = "WARN"
+	Error = "ERROR"
+
 	maxSize    = 5 << 20
 	maxEntries = 500
 )
 
-var files = [...]string{"gateway.log", "gateway.1.log", "gateway.2.log"}
+var files = [...]string{"gateway.jsonl", "gateway.1.jsonl", "gateway.2.jsonl"}
+
+type Details map[string]any
 
 type Entry struct {
-	Time    string `json:"time"`
-	Level   string `json:"level"`
-	Message string `json:"message"`
+	Time    string  `json:"time"`
+	Level   string  `json:"level"`
+	Event   string  `json:"event"`
+	Message string  `json:"message"`
+	Details Details `json:"details"`
 }
 
 type Store struct {
 	Dir    string
-	Logger *log.Logger
 	mu     sync.Mutex
 	recent []Entry
 	file   *os.File
@@ -36,7 +42,6 @@ type Store struct {
 
 func Open(dataDir string) *Store {
 	s := &Store{Dir: filepath.Join(dataDir, "logs")}
-	s.Logger = log.New(s, "", 0)
 	if os.MkdirAll(s.Dir, 0700) == nil {
 		s.loadRecent()
 		s.openFile()
@@ -92,10 +97,9 @@ func (s *Store) loadRecent() {
 		data = bytes.TrimSuffix(data, []byte("\n"))
 		for len(data) > 0 && len(s.recent) < maxEntries {
 			i := bytes.LastIndexByte(data, '\n') + 1
-			stamp, rest, _ := strings.Cut(string(data[i:]), " ")
-			level, message, ok := strings.Cut(rest, " ")
-			if ok && allowed(message) {
-				s.recent = append(s.recent, Entry{stamp, level, message})
+			var entry Entry
+			if json.Unmarshal(data[i:], &entry) == nil {
+				s.recent = append(s.recent, entry)
 			}
 			if i == 0 {
 				break
@@ -115,51 +119,38 @@ func (s *Store) Recent() []Entry {
 	return append([]Entry{}, s.recent...)
 }
 
-// The gateway logger is also net/http's ErrorLog. Do not persist raw server errors.
-func allowed(message string) bool {
-	return (strings.HasPrefix(message, "gateway event=") || strings.HasPrefix(message, "app event=")) && !strings.ContainsAny(message, "\r\n")
-}
-
-func severity(message string) string {
-	_, fields, _ := strings.Cut(message, " event=")
-	name, _, _ := strings.Cut(fields, " ")
-	switch {
-	case strings.HasSuffix(name, "_failed"), strings.Contains(message, " outcome=error "):
-		return "ERROR"
-	case strings.HasSuffix(name, "_rejected"), strings.HasSuffix(name, "_cancelled"), name == "extension_disconnected",
-		strings.Contains(message, " outcome=cancelled "), strings.Contains(message, " checkpoint=failed "),
-		strings.HasSuffix(message, " reason=browser_exit"), strings.HasSuffix(message, " to=login_required"), strings.HasSuffix(message, " to=restricted"):
-		return "WARN"
-	default:
-		return "INFO"
+// Record accepts controlled diagnostic fields only. HTTP errors and request data
+// must never be forwarded directly to the journal.
+func (s *Store) Record(level, event, message string, details Details) {
+	if s == nil {
+		return
 	}
-}
-
-func (s *Store) Write(p []byte) (int, error) {
-	message := strings.TrimSuffix(string(p), "\n")
-	if !allowed(message) {
-		return len(p), nil
+	if details == nil {
+		details = Details{}
 	}
-	entry := Entry{time.Now().Format(time.RFC3339), severity(message), message}
-	line := entry.Time + " " + entry.Level + " " + entry.Message + "\n"
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	entry := Entry{Time: time.Now().Format(time.RFC3339Nano), Level: level, Event: event, Message: message, Details: details}
 	if len(s.recent) == maxEntries {
 		s.recent = s.recent[1:]
 	}
 	s.recent = append(s.recent, entry)
-	if len(line) > maxSize {
-		return len(p), nil
+	if s.file == nil {
+		return
 	}
-	if s.file != nil && s.size+int64(len(line)) > maxSize {
+	data, err := json.Marshal(entry)
+	if err != nil || len(data)+1 > maxSize {
+		return
+	}
+	line := append(data, '\n')
+	if s.size+int64(len(line)) > maxSize {
 		s.rotate()
 	}
 	if s.file != nil {
-		n, err := s.file.WriteString(line)
+		n, err := s.file.Write(line)
 		s.size += int64(n)
 		if err != nil {
 			s.closeFile()
 		}
 	}
-	return len(p), nil
 }

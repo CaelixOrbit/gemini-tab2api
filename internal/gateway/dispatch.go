@@ -1,14 +1,26 @@
 package gateway
 
-import "time"
+import (
+	"time"
+
+	"github.com/CaelixOrbit/gemini-tab2api/internal/logs"
+)
 
 func (s *Server) updateQuotaLocked(quota *quotaStatus, ready bool) {
 	if quota == nil || quota.Reached == nil {
 		return
 	}
 	if *quota.Reached {
+		if s.quota == nil {
+			details := logs.Details{}
+			if quota.ResetAt > 0 {
+				details["reset_at"] = quota.ResetAt
+			}
+			s.opts.Logger.Record(logs.Warn, "gateway.quota_reached", "Gemini 使用额度已用尽，新请求将暂停受理", details)
+		}
 		s.quota = quota
-	} else if ready {
+	} else if ready && s.quota != nil {
+		s.opts.Logger.Record(logs.Info, "gateway.quota_restored", "Gemini 使用额度已恢复", nil)
 		s.quota = nil
 	}
 }
@@ -29,7 +41,16 @@ func (s *Server) updateExtensionStatus(ext *extension, msg extensionMessage) {
 	s.updateQuotaLocked(msg.Quota, msg.Access == "ready")
 	s.mu.Unlock()
 	if previous != msg.Access {
-		s.opts.Logger.Printf("gateway event=extension_access connection_id=%s from=%s to=%s", ext.id, previous, msg.Access)
+		level, message := logs.Info, "正在检测 Gemini 页面状态"
+		switch msg.Access {
+		case "login_required":
+			level, message = logs.Warn, "请在受管浏览器中登录 Gemini"
+		case "restricted":
+			level, message = logs.Warn, "Gemini 账号受限，请在浏览器中查看详情"
+		case "ready":
+			message = "Gemini 页面已就绪"
+		}
+		s.opts.Logger.Record(level, "gateway.extension_access", message, logs.Details{"connection_id": ext.id, "from": previous, "to": msg.Access})
 	}
 }
 

@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"time"
+
+	"github.com/CaelixOrbit/gemini-tab2api/internal/logs"
 )
 
 type chatRun struct {
@@ -93,12 +95,12 @@ func (s *Server) abortAndRelease(ext *extension, run *chatRun) {
 	defer cancel()
 	if ext.write(ctx, map[string]string{"type": "gw:abort_request", "requestId": run.id}) != nil {
 		s.disconnect(ext)
-		s.opts.Logger.Printf("gateway event=chat_abort_failed request_id=%s connection_id=%s reason=abort_write_failed", run.id, ext.id)
+		s.opts.Logger.Record(logs.Error, "gateway.chat_abort_failed", "未能向扩展发送取消请求", logs.Details{"request_id": run.id, "connection_id": ext.id, "reason": "abort_write_failed"})
 		return
 	}
 	select {
 	case <-run.done:
-		s.opts.Logger.Printf("gateway event=chat_abort_settled request_id=%s connection_id=%s", run.id, ext.id)
+		s.opts.Logger.Record(logs.Info, "gateway.chat_abort_settled", "扩展已结束处理取消的请求", logs.Details{"request_id": run.id, "connection_id": ext.id})
 	case <-ctx.Done():
 		if !run.finished() {
 			reason := "extension_disconnected"
@@ -106,7 +108,7 @@ func (s *Server) abortAndRelease(ext *extension, run *chatRun) {
 				reason = "abort_timeout"
 			}
 			s.disconnect(ext)
-			s.opts.Logger.Printf("gateway event=chat_abort_failed request_id=%s connection_id=%s reason=%s", run.id, ext.id, reason)
+			s.opts.Logger.Record(logs.Error, "gateway.chat_abort_failed", "未收到扩展的取消确认，连接已断开", logs.Details{"request_id": run.id, "connection_id": ext.id, "reason": reason})
 		}
 	}
 }

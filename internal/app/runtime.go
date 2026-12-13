@@ -33,14 +33,17 @@ func run(ctx context.Context, dev bool, session *desktop.Session, assets fs.FS) 
 	journal := logs.Open(e.DataDir)
 	defer journal.Close()
 	session.SetLogs(journal)
-	logger := journal.Logger
-	logger.Printf("app event=starting env=%s", e.Mode)
+	journal.Record(logs.Info, "app.starting", "正在启动应用", logs.Details{"env": e.Mode})
 	phase := "configuration"
 	defer func() {
 		if err != nil {
-			logger.Printf("app event=runtime_failed phase=%s", phase)
+			stage := map[string]string{
+				"configuration": "读取配置", "chromium": "准备 Chromium", "database": "打开数据库", "pairing": "准备扩展配对",
+				"gateway": "启动本地网关", "extension": "解包扩展", "launch": "启动 Chromium", "close": "关闭 Chromium",
+			}
+			journal.Record(logs.Error, "app.runtime_failed", stage[phase]+"失败", logs.Details{"phase": phase})
 		}
-		logger.Print("app event=stopped")
+		journal.Record(logs.Info, "app.stopped", "应用后台服务已停止", nil)
 	}()
 
 	cfg, err := storage.LoadOrCreateConfig(e)
@@ -84,7 +87,7 @@ func run(ctx context.Context, dev bool, session *desktop.Session, assets fs.FS) 
 
 	phase = "gateway"
 	server := gateway.New(gateway.Options{
-		Logger:          logger,
+		Logger:          journal,
 		DB:              db,
 		Env:             e.Mode,
 		InstanceID:      instanceID,
@@ -105,14 +108,13 @@ func run(ctx context.Context, dev bool, session *desktop.Session, assets fs.FS) 
 	if err != nil {
 		return fmt.Errorf("start gateway: %w", err)
 	}
-	logger.Printf("gateway event=started env=%s browser=chromium", e.Mode)
 	defer func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if server.Shutdown(shutdownCtx) != nil {
-			logger.Print("gateway event=shutdown_failed")
+			journal.Record(logs.Error, "gateway.shutdown_failed", "网关未能正常关闭", nil)
 		} else {
-			logger.Print("gateway event=stopped")
+			journal.Record(logs.Info, "gateway.stopped", "本地网关已关闭", nil)
 		}
 	}()
 
@@ -135,7 +137,7 @@ func run(ctx context.Context, dev bool, session *desktop.Session, assets fs.FS) 
 		return err
 	}
 	session.BrowserStarted(managed)
-	logger.Printf("gateway event=managed_browser_started browser=chromium")
+	journal.Record(logs.Info, "gateway.managed_browser_started", "Chromium 已启动，正在连接扩展", logs.Details{"browser": "chromium"})
 	if browserWindowControls {
 		go waitForLogin(ctx, managed, server, session, cfg.BrowserMode == "hidden")
 	}
@@ -149,7 +151,11 @@ func run(ctx context.Context, dev bool, session *desktop.Session, assets fs.FS) 
 	}
 	phase = "close"
 	closeErr := managed.Close()
-	logger.Printf("gateway event=managed_browser_ended browser=chromium reason=%s", reason)
+	level, message := logs.Info, "Chromium 已关闭"
+	if reason == "browser_exit" {
+		level, message = logs.Warn, "Chromium 已退出，重启应用后可继续使用对话服务"
+	}
+	journal.Record(level, "gateway.managed_browser_ended", message, logs.Details{"browser": "chromium", "reason": reason})
 
 	<-ctx.Done()
 	return closeErr

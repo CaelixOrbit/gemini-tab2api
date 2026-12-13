@@ -3,6 +3,8 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -12,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/CaelixOrbit/gemini-tab2api/internal/logs"
 	"github.com/CaelixOrbit/gemini-tab2api/internal/storage"
 )
 
@@ -37,7 +40,7 @@ type Options struct {
 	MaxConcurrency  int
 	MaxQueued       int
 	MaxWarmTabs     int
-	Logger          *log.Logger
+	Logger          *logs.Store
 }
 
 type Server struct {
@@ -88,16 +91,13 @@ func New(opts Options) *Server {
 	if opts.MaxWarmTabs <= 0 {
 		opts.MaxWarmTabs = 8
 	}
-	if opts.Logger == nil {
-		opts.Logger = log.Default()
-	}
 	ctx, stop := context.WithCancel(context.Background())
 	s := &Server{opts: opts, ctx: ctx, stop: stop, inFlightURLs: make(map[string]bool)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ws", s.serveWS)
 	mux.HandleFunc("/v1/models", s.authenticate("/v1/models", http.MethodGet, s.models))
 	mux.HandleFunc("/v1/chat/completions", s.authenticate("/v1/chat/completions", http.MethodPost, s.chatCompletions))
-	s.http = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ErrorLog: opts.Logger}
+	s.http = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}
 	return s
 }
 
@@ -118,9 +118,11 @@ func (s *Server) Start() (net.Addr, error) {
 		return nil, err
 	}
 	s.addr = ln.Addr()
+	port := s.addr.(*net.TCPAddr).Port
+	s.opts.Logger.Record(logs.Info, "gateway.started", fmt.Sprintf("本地网关已启动，正在监听端口 %d", port), logs.Details{"env": s.opts.Env, "browser": "chromium", "port": port})
 	go func() {
 		if err := s.http.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			s.opts.Logger.Print("gateway event=http_serve_failed")
+			s.opts.Logger.Record(logs.Error, "gateway.http_serve_failed", "网关已停止接收请求，请重启应用", nil)
 		}
 	}()
 	return s.addr, nil
@@ -228,7 +230,7 @@ func (s *Server) acquire(ctx context.Context, requestID string) (*extension, *ch
 
 	wait, cancel := context.WithTimeout(ctx, s.opts.QueueTimeout)
 	defer cancel()
-	s.opts.Logger.Printf("gateway event=chat_queued request_id=%s queue_depth=%d", requestID, depth)
+	s.opts.Logger.Record(logs.Info, "gateway.chat_queued", fmt.Sprintf("请求已排队，当前排在第 %d 位", depth), logs.Details{"request_id": requestID, "queue_depth": depth})
 	select {
 	case <-ready:
 	case <-wait.Done():

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/CaelixOrbit/gemini-tab2api/internal/logs"
 	"github.com/coder/websocket"
 )
 
@@ -120,8 +121,10 @@ func (s *Server) runChat(ctx context.Context, w http.ResponseWriter, req *chatRe
 		diagnostic.reject(w, extensionDisconnected.withDiagnostic("chat_write_failed"))
 		return
 	}
-	s.opts.Logger.Printf("gateway event=chat_dispatched request_id=%s connection_id=%s route=%s history_messages=%d prompt_chars=%d attachments=%d dispatch_ms=%d",
-		run.id, ext.id, diagnostic.route, history.messageCount, prepared.logicalChars, len(prepared.attachments), time.Since(dispatchStart).Milliseconds())
+	s.opts.Logger.Record(logs.Info, "gateway.chat_dispatched", "请求已发送给浏览器扩展", logs.Details{
+		"request_id": run.id, "connection_id": ext.id, "route": diagnostic.route, "history_messages": history.messageCount,
+		"prompt_chars": prepared.logicalChars, "attachments": len(prepared.attachments), "dispatch_ms": time.Since(dispatchStart).Milliseconds(),
+	})
 
 	reply := &chatReply{
 		w: w, stream: req.Stream, includeUsage: req.StreamOptions.IncludeUsage,

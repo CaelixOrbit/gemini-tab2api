@@ -1,13 +1,16 @@
 package gateway
 
 import (
-	"log"
+	"fmt"
 	"net/http"
+	"slices"
 	"time"
+
+	"github.com/CaelixOrbit/gemini-tab2api/internal/logs"
 )
 
 type chatDiagnostic struct {
-	logger       *log.Logger
+	logger       *logs.Store
 	requestID    string
 	connectionID string
 	start        time.Time
@@ -51,9 +54,61 @@ func (d *chatDiagnostic) end(outcome, reason string, fault *apiError) {
 			checkpoint = d.reply.checkpointStatus
 		}
 	}
-	d.logger.Printf("gateway event=chat_end request_id=%s connection_id=%s outcome=%s phase=%s route=%s model=%s stream=%t sse_started=%t status=%d error_code=%s source=%s reason=%q checkpoint=%s queue_ms=%d prepare_ms=%d elapsed_ms=%d reply_bytes=%d",
-		d.requestID, d.connectionID, outcome, d.phase, d.route, d.model, d.stream, sseStarted, status, code, source, reason, checkpoint,
-		d.queueTime.Milliseconds(), d.prepareTime.Milliseconds(), time.Since(d.start).Milliseconds(), replyBytes)
+	elapsed := time.Since(d.start).Milliseconds()
+	level, message := logs.Info, "对话请求已完成"
+	switch {
+	case outcome == "cancelled":
+		level, message = logs.Warn, "对话请求已取消"
+	case outcome == "error":
+		level, message = logs.Error, chatFailure(code, reason)
+	case checkpoint == "failed":
+		level, message = logs.Warn, "对话已完成，但未能保存续聊记录"
+	}
+	if slices.Contains(defaultModels, d.model) {
+		message = d.model + " · " + message
+	}
+	if elapsed >= 1000 {
+		message += fmt.Sprintf("，耗时 %.1f 秒", float64(elapsed)/1000)
+	} else {
+		message += fmt.Sprintf("，耗时 %d 毫秒", elapsed)
+	}
+	d.logger.Record(level, "gateway.chat_end", message, logs.Details{
+		"request_id": d.requestID, "connection_id": d.connectionID, "outcome": outcome, "phase": d.phase, "route": d.route, "model": d.model,
+		"stream": d.stream, "sse_started": sseStarted, "status": status, "error_code": code, "source": source, "reason": reason, "checkpoint": checkpoint,
+		"queue_ms": d.queueTime.Milliseconds(), "prepare_ms": d.prepareTime.Milliseconds(), "elapsed_ms": elapsed, "reply_bytes": replyBytes,
+	})
+}
+
+func chatFailure(code, reason string) string {
+	switch code {
+	case "bridge_busy":
+		if reason == "queue_timeout" {
+			return "对话请求排队超时"
+		}
+		return "请求队列已满，请稍后重试"
+	case "rate_limit_exceeded":
+		return "Gemini 使用额度已用尽"
+	case "gemini_login_required":
+		return "请先登录 Gemini"
+	case "gemini_account_restricted", "gemini_access_denied":
+		return "当前账号无法访问 Gemini"
+	case "gemini_reply_timeout", "gemini_prepare_timeout":
+		return "等待 Gemini 响应超时"
+	case "extension_unavailable", "extension_disconnected":
+		return "浏览器扩展未连接"
+	case "extension_upgrade_required":
+		return "请重新加载扩展并刷新 Gemini 页面"
+	case "unsupported_model":
+		return "请求的模型不可用"
+	case "invalid_messages", "invalid_json", "unsupported_parameter", "unsupported_reasoning_effort", "invalid_tools", "invalid_tool_choice":
+		return "对话请求格式或参数有误"
+	case "request_too_large", "attachments_too_large":
+		return "请求或附件超出大小限制"
+	case "conversation_storage_error":
+		return "无法读写续聊记录"
+	default:
+		return "对话请求失败"
+	}
 }
 
 func (d *chatDiagnostic) reject(w http.ResponseWriter, fault *apiError) {

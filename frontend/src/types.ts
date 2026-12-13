@@ -34,5 +34,7 @@ export interface Actions {
 export interface LogEntry {
   time: string;
   level: "INFO" | "WARN" | "ERROR";
+  event: string;
   message: string;
+  details: Record<string, string | number | boolean>;
 }

@@ -14,7 +14,7 @@ import { linkStages, overallHealth } from "./status";
 const routes = {
   overview: { label: "概览", description: "查看本地网关、浏览器扩展与 Gemini 登录状态", icon: "activity" },
   browser: { label: "浏览器与扩展", description: "查看 Chromium 运行状态与扩展目录", icon: "globe" },
-  logs: { label: "运行日志", description: "查看最近 500 条日志，最新记录在前", icon: "logs" },
+  logs: { label: "运行日志", description: "最近 500 条记录，点击展开详情", icon: "logs" },
   settings: { label: "接入与设置", description: "复制 API 接入信息，查看窗口后台行为", icon: "settings" },
 } as const;
 
