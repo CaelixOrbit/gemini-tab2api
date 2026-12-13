@@ -109,7 +109,7 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
         run: |
           version=${GITHUB_REF_NAME#v}
-          ldflags="-s -w -X github.com/CaelixOrbit/gemini-tab2api/internal/updater.Version=$version"
+          ldflags="-s -w -X github.com/CaelixOrbit/gemini-tab2api/internal/app.Version=$version"
           filename="gemini-tab2api-$GOOS-$GOARCH-v$version"
           mkdir -p dist
 

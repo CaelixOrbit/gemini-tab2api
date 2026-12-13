@@ -28,27 +28,32 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 
 | 模块路径 | 核心职责 |
 | :--- | :--- |
-| `internal/storage` | 读写明文 `config.json` 静态设置；使用纯 Go 驱动 `modernc.org/sqlite` 管理多轮会话路由指针与轻量请求摘要。 |
-| `internal/platform` | 安装并托管 Chromium。Windows 通过 Job Object 管理进程树并支持显示和隐藏浏览器窗口，Unix 使用进程组。 |
+| `main.go` | 解析启动参数，嵌入前端、扩展与图标资源。 |
+| `internal/app` | 管理 Wails 生命周期与托盘，协调浏览器、扩展和网关启动及退出。发布时通过 `internal/app.Version` 注入版本号。 |
+| `internal/logs` | 保存当前环境的应用和网关诊断事件，管理文件轮转与最近记录。 |
+| `internal/desktop` | 向控制面板提供运行状态、安装 Chromium、显示和隐藏浏览器、复制连接信息及退出等操作。 |
+| `internal/env` | 解析环境目录与默认端口，管理单实例锁。 |
+| `internal/storage` | 读写 `config.json`，同步扩展及配对信息，使用 SQLite 保存身份与会话路由。 |
+| `internal/browser` | 安装并托管 Chromium。Windows 通过 Job Object 管理进程树并支持显示和隐藏浏览器窗口，Unix 使用进程组。 |
 | `internal/gateway` | 基于 Go 标准库与 `github.com/coder/websocket` 提供 OpenAI HTTP/SSE 接口、本地 WebSocket 调度中心、内存并发锁与有界等待队列、以及工具编解码。 |
 | `extension/` | 基于 WXT 构建的 Chromium MV3 扩展。构建产物 `extension/.output/chrome-mv3/` 内嵌进发行版单文件可执行程序，运行期解包至环境私有目录，**构建产物内不含任何密钥**。 |
-| `frontend/` & Wails v3 | React/TypeScript 桌面控制面板与系统托盘，通过 Wails 绑定读取脱敏状态、一键复制 `api_key`、调整 `max_warm_tabs` 等配置及唤起托管登录窗口。 |
+| `frontend/` & Wails v3 | React/TypeScript 桌面控制面板通过 Wails 绑定访问 `internal/desktop`。 |
 
 ### 1.3 轻量双环境运行分流（`prod` / `dev`）
 
-为避免日常调试开发抢占正式环境端口或覆盖登录态，程序入口支持通过 `--dev` 参数（或调试构建标志）切换运行目录，无需独立重型框架：
+开发构建可通过 `--dev` 启用独立的调试环境。发行构建只提供生产环境。两个环境分别使用独立的数据目录。
 
 | 隔离项 | 生产环境（默认 `prod`） | 开发调试（`--dev`） |
 | :--- | :--- | :--- |
 | **默认监听端点** | `http://127.0.0.1:18765` | `http://127.0.0.1:28765` |
 | **状态根目录** | `<用户数据目录>/GeminiTab2API/prod/` | `<用户数据目录>/GeminiTab2API/dev/` |
-| **OS 单实例锁** | `gemini-tab2api-prod` | `gemini-tab2api-dev` |
+| **OS 单实例锁** | Windows 使用 `gemini-tab2api-prod`，Unix 使用环境目录中的 `instance.lock` | Windows 使用 `gemini-tab2api-dev`，Unix 使用环境目录中的 `instance.lock` |
 | **扩展发现方式** | 读取本环境解包扩展内的私有 `bridge-bootstrap.json` | 同左（独立目录与独立密钥） |
 
 - 用户数据根目录：Windows 取 `%LocalAppData%`，macOS 取 `~/Library/Application Support`，Linux 取 `$XDG_DATA_HOME`（缺省 `~/.local/share`）。
 - Windows 和 macOS（x64、ARM64）以及 Linux x64 使用当前环境 `browser/` 下的独立 Chromium。缺失时等待用户点击安装，下载并解压官方快照。
 - Linux ARM64 优先使用系统 Chromium。缺失时，用户点击安装后通过 `pkexec` 请求系统授权，分别调用 Debian 的 apt-get、Ubuntu 的 snap、Fedora 的 dnf 或 Arch 的 pacman。其他发行版需手动安装，点击重试后重新探测。
-- Chromium 通过 `--user-data-dir` 使用当前环境的 `profiles/chromium/`，通过 `--load-extension` 自动加载同环境的 `extension/`。Snap 版改用 `~/snap/chromium/common/GeminiTab2API/<模式>/` 下的这两个目录，配置和数据库路径保持不变。
+- Chromium 通过 `--user-data-dir` 使用当前环境的 `profile/`，通过 `--load-extension` 自动加载同环境的 `extension/`。Snap 版改用 `~/snap/chromium/common/GeminiTab2API/<模式>/` 下的这两个目录，配置和数据库路径保持不变。
 - 启动时先取得 OS 级单实例锁，加载配置并确认 Chromium 可用，再绑定回环端口、准备扩展与当前环境的 `bridge-bootstrap.json`，最后启动浏览器。端口被占用时报告错误。
 
 ## 2. 安全边界与本地认证协议
@@ -56,9 +61,8 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 ### 2.1 Gateway ↔ Extension 私有化部署与单步密钥认证
 
 1. **无密钥通用包**：嵌入发行版可执行文件内的扩展包不包含任何硬编码密钥或端口配置。
-2. **动态生成凭据**：网关初始化当前环境时，使用密码学安全随机数生成器（CSPRNG）生成：
+2. **动态生成凭据**：首次初始化时为当前环境生成实例 UUID 并写入 SQLite，每次启动时重新生成配对密钥。
    - 环境安装 UUID（`instanceId`）
-   - 受管浏览器 Profile UUID（`profileId`）
    - 256 位本地配对密钥 `pairingKey`（64 位小写 hex）
 3. **私有 Bootstrap 注入**：每次启动将通用扩展就地同步到当前环境的私有目录，不删除目录，并原子写入受当前桌面用户 ACL 保护的 `bridge-bootstrap.json`：
    ```json
@@ -66,7 +70,6 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
      "protocol": 1,
      "env": "prod",
      "instanceId": "9ea55198-5a0d-4ada-83c6-ed4c12af3676",
-     "profileId": "e261bb84-d606-4777-b67d-53c697dec115",
      "wsUrl": "ws://127.0.0.1:18765/ws",
      "pairingKey": "<64-hex-chars>"
    }
@@ -74,7 +77,7 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
    该文件仅由 `Background SW` 通过 `runtime.getURL("bridge-bootstrap.json")` 读取，严禁列入 `web_accessible_resources`，不暴露给 `Content Script` 或任何网页。
 4. **单步密钥认证**：
    - WebSocket 仅监听回环地址 `127.0.0.1`，握手时强制校验 `Origin` 必须匹配已登记的 `chrome-extension://<extensionId>`。
-   - 扩展连接后直接发送 `ext:hello` 携带 `pairingKey`、`instanceId`、`profileId` 与 `capabilities`；网关使用常量时间比对（`crypto/subtle.ConstantTimeCompare`）校验通过后，分配本次连接 UUID `connectionId` 并回复 `gw:hello_ack`（总超时 `5 s`）。
+   - 扩展连接后直接发送 `ext:hello` 携带 `pairingKey`、`instanceId` 与 `capabilities`；网关使用常量时间比对（`crypto/subtle.ConstantTimeCompare`）校验通过后，分配本次连接 UUID `connectionId` 并回复 `gw:hello_ack`（总超时 `5 s`）。
 
 ### 2.2 OpenAI HTTP 接口鉴权
 
@@ -160,30 +163,29 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 
 ## 5. 多轮会话路由与存储设计
 
-### 5.1 三元组统一路由协议
+### 5.1 会话路由协议
 
-网页精确会话 URL（`https://gemini.google.com/app/<id>`）是可靠续聊的路由锚点。网关不存储聊天原文，而是统一使用三元组联合键 **`(profile_id, namespace_id, prefix_hash) → conversation_url`** 定位现有会话：
+网页精确会话 URL（`https://gemini.google.com/app/<id>`）是可靠续聊的路由锚点。网关不存储聊天原文，而是使用联合键 **`(namespace_id, prefix_hash) → conversation_url`** 定位现有会话：
 
 1. **联合定位键定义**：
-   - **`profile_id`**：当前使用的受管浏览器 Profile 标识，确保账号级物理隔离。
    - **`namespace_id`**：非空 `prompt_cache_key` 记为 `"pc:<val>"`；未提供或为空时，命名空间为空串。
    - **`prefix_hash`**：按顺序序列化消息所得的 SHA-256 十六进制指纹，包含角色、正文、原始附件内容和工具调用/结果。只在非空后缀之前的最后一条 `assistant` 消息边界查找，不能仅凭命名空间或当前活动页面续聊。`tools`、`tool_choice`、模型和思考档位均不入键，仅改变这些设置不触发新分支。
 
 2. **当前实现：多标签页续聊和检查点**：
    - **先确认页面，再选择发送内容**：网关按 `max_concurrency` 维护并发请求槽位；扩展为每个请求绑定一个受管 Gemini 标签页，每个标签页独占一个独立浏览器窗口且窗口内严格只有一个活动标签页。前缀命中且目标 `conversation_url` 未被占用时，确认该标签已打开指定的精确 URL；未命中或准备阶段无法确认命中页时，在该标签上打开或重载空白 `/app`。同一 `conversation_url` 已被占用时，网关跳过复用并自动新开空白对话标签页并发分叉。登录或权限错误不当作续聊命中。若连空白页也无法确认，不发送任何提示词。
    - **确认命中才发后缀**：命中且页面确认后，仅序列化发送边界后的消息；空白页发送全量。增量包含所有新增 `tool` 消息，可供模型按前一条已确认回复中工具调用 ID 的顺序关联结果。两种方式均保留本轮工具定义、约束、附件和 4.2 的长文本处理；文件名中的消息数仍取原请求总条数。
-   - **失效与推进**：续聊任务派发前删除该 URL 的旧检查点。流式与非流式都在可见正文和工具调用校验完成后，用客户端收到的规范 `assistant` 消息（包括工具调用 ID、参数和工具型回复的 `null` 正文）续算同一指纹。仅成功且取得精确 URL 时，在成功终帧前原子将 `(profile_id, namespace_id, new_full_hash)` 指向该 URL，并确保每个 URL 只保留当前检查点。新会话没有精确 URL 时仍返回回复，但不登记路由；续聊终态 URL 不一致、失败或取消时不登记。
+   - **失效与推进**：续聊任务派发前删除该 URL 的旧检查点。流式与非流式都在可见正文和工具调用校验完成后，用客户端收到的规范 `assistant` 消息（包括工具调用 ID、参数和工具型回复的 `null` 正文）续算同一指纹。仅成功且取得精确 URL 时，在成功终帧前原子将 `(namespace_id, new_full_hash)` 指向该 URL，并确保每个 URL 只保留当前检查点。新会话没有精确 URL 时仍返回回复，但不登记路由；续聊终态 URL 不一致、失败或取消时不登记。
 
 3. **当轮工具调用校验**：启用工具时，网关在向客户端输出 `tool_calls` 前，按 4.3 用本轮 `tools` 和 `tool_choice` 确定的允许列表校验模型本轮可见正文中的调用。若工具名不在允许列表内，拒绝工具块并报 `invalid_tool_call`，不将其作为 `tool_calls` 下发，也不推进成功路由指针。历史工具调用不受本轮允许列表约束；未启用工具时仍按 4.3，不解析回复中的工具块。
 
 4. **标签页池与并发隔离（已实现）**：
    - **分支并存与并发隔离**：主 Agent 与并发子 Agent（如共享同一 `prompt_cache_key` 的多个 `explore` 任务）因历史消息前缀不同，各自生成独立的 `prefix_hash`，天然隔离到不同网页标签页互不干扰；用户在客户端修改历史消息时亦自动开启新分支且**绝不关闭或销毁同命名空间下的旧标签页**。
-   - **目标 URL 忙碌自动分叉**：并发互斥锁由 Go 网关在内存中维护（`map[string]bool`），粒度绑定在具体的 `conversation_url` 上。同一命名空间下的不同分支可在 `max_concurrency` 配额内完全并行执行；若极短时间内多个请求命中完全相同的三元组且目标 `conversation_url` 正被占用，后到请求自动跳过复用并**新开一个空白对话标签页并发执行**，不返回 `409`。
-   - **可配置标签页池上限（LRU 淘汰与恢复）**：单 Profile 活跃浏览器标签页上限由 `config.json` 中的 `max_warm_tabs` 控制（默认 `8`）。当需要新开对话且活跃标签页达到上限时，按 LRU 策略自动关闭最久未活动的**空闲**标签页以释放内存；因 `conversation_url` 仍持久化在 SQLite 中，后续若再次命中该分支，在池中重新导航打开该 URL 即可无缝恢复。
+   - **目标 URL 忙碌自动分叉**：并发互斥锁由 Go 网关在内存中维护（`map[string]bool`），粒度绑定在具体的 `conversation_url` 上。同一命名空间下的不同分支可在 `max_concurrency` 配额内完全并行执行；若极短时间内多个请求命中相同的路由键且目标 `conversation_url` 正被占用，后到请求自动跳过复用并**新开一个空白对话标签页并发执行**，不返回 `409`。
+   - **可配置标签页池上限（LRU 淘汰与恢复）**：活跃浏览器标签页上限由 `config.json` 中的 `max_warm_tabs` 控制（默认 `8`）。当需要新开对话且活跃标签页达到上限时，按 LRU 策略自动关闭最久未活动的**空闲**标签页以释放内存；因 `conversation_url` 仍持久化在 SQLite 中，后续若再次命中该分支，在池中重新导航打开该 URL 即可无缝恢复。
 
 ### 5.2 SQLite 数据库结构（`state.sqlite3`）
 
-当前由 Go 的单请求队列串行使用受管标签页，SQLite 仅保存路由、前缀指纹与必要元数据，不保存聊天原文。若检测到旧路由骨架，初始化事务将其重命名为 `route_pointers_legacy`，创建新的三元组表；不会把未经验证的旧指针用于派发。SQLite 连接配置：
+环境初始化时打开当前环境的数据库，创建缺失的表。SQLite 仅保存实例标识、路由、前缀指纹与必要元数据，不保存聊天原文。SQLite 连接配置如下。
 
 ```sql
 PRAGMA journal_mode = WAL;
@@ -195,30 +197,25 @@ PRAGMA busy_timeout = 5000;
 
 | 表名 | 核心字段与索引说明 |
 | :--- | :--- |
-| `conversations` | `conversation_id` (PK), `profile_id`, `conversation_url`, `model`, `effort`, `state` (`ready`/`retired`), `created_at`, `updated_at`。建 `UNIQUE(profile_id, conversation_url)`。 |
-| `route_pointers` | `(profile_id, namespace_id, prefix_hash)` 联合主键，`conversation_id` (唯一 FK)，`updated_at`。`tool_refresh_json` 随检查点记录完整工具定义指纹、连续简版轮数及累计字符数，不参与路由；旧记录缺少该状态时发完整版。`previous_tool_call_ids_json` 保留但当前不写入，续聊所需 ID 来自已经匹配的前缀。过期清理属于后续设计。 |
-| `request_log`（后续设计） | `request_id` (PK), `model`, `effort`, `stream`, `http_status`, `error_code`, `duration_ms`, `created_at`。仅存脱敏统计摘要供 GUI 面板查看，定期清理超过 `request_log_retention_days` 的记录。 |
+| `meta` | 用 `instance_id` 保存当前环境的实例 UUID。 |
+| `conversations` | `conversation_id` (PK), `conversation_url`, `model`, `effort`, `state` (`ready`/`retired`), `created_at`, `updated_at`。建 `UNIQUE(conversation_url)`。 |
+| `route_pointers` | `(namespace_id, prefix_hash)` 联合主键，`conversation_id` (唯一 FK)，`updated_at`。`tool_refresh_json` 随检查点记录完整工具定义指纹、连续简版轮数及累计字符数，不参与路由。续聊所需 ID 来自已经匹配的前缀。过期清理属于后续设计。 |
+| `request_log`（后续设计） | `request_id` (PK), `model`, `effort`, `stream`, `http_status`, `error_code`, `duration_ms`, `created_at`。仅存脱敏统计摘要供 GUI 面板查看。 |
 
 ### 5.3 静态配置文件（`config.json`）
 
 ```json
 {
-  "schema_version": 1,
-  "listen_host": "127.0.0.1",
   "port": 18765,
   "api_key": "<auto-generated-high-entropy-key>",
   "browser_mode": "hidden",
-  "start_on_login": false,
   "max_concurrency": 6,
   "max_queued": 6,
   "max_warm_tabs": 8,
   "queue_timeout_ms": 30000,
   "run_timeout_ms": 330000,
   "default_model": "gemini-4-neon",
-  "default_effort": "high",
-  "max_inline_prompt_bytes": 128000,
-  "max_context_size": 800000,
-  "request_log_retention_days": 30
+  "default_effort": "high"
 }
 ```
 
@@ -226,16 +223,16 @@ PRAGMA busy_timeout = 5000;
 
 ### 6.1 WebSocket 消息格式与生命周期
 
-- **传输规范**：单条完整的 WebSocket Text Frame 对应一个 UTF-8 JSON 对象（不支持二进制帧与批量数组）。每环境同一时刻仅允许一个活跃的 Profile 连接；若同 Profile 重连，先使旧 `connectionId` 失效并终止其未完成请求，再接纳新连接。
+- **传输规范**：单条完整的 WebSocket Text Frame 对应一个 UTF-8 JSON 对象（不支持二进制帧与批量数组）。每环境同一时刻仅允许一个活跃的扩展连接；若扩展重连，先使旧 `connectionId` 失效并终止其未完成请求，再接纳新连接。
 - **心跳保活**：网关每 `20 s` 发送带递增正整数 `nonce` 的 `gw:ping`，SW 必须回复相同 `nonce` 的 `ext:pong`；超过 `60 s` 未收到匹配 `pong` 则主动断开并触发指数退避重连（`1 s` 起步，最大 `60 s`，带随机抖动）。
 - **续聊能力**：`ext:hello` 声明 `resumeConversations`，由 `gw:hello_ack` 确认。未声明能力的旧扩展不会收到准备或聊天任务；聊天请求返回 `503 extension_upgrade_required`，提示重载扩展并刷新受管 Gemini 页。
 - **按请求准备标签页**：`gw:prepare_chat` 请求已匹配的精确会话 URL，未命中时省略 URL。扩展为每个请求从标签页池中选择或新建一个独立窗口标签页（窗口内严格只有一个活动标签页），确认目标文档；找不到目标或短时导航不能确认时，准备空白 `/app` 并以该 URL 回复 `ext:chat_ready`。网关据此选择全量或后缀，并只发一次带同一确认 URL 的 `gw:chat_request`。扩展派发前核对已绑定的标签页和文档，内容脚本在点击前再核对 URL。任务发出后如果确认失效，则终止请求，不换页重发。
 - **终态唯一性**：`ext:chat_ready` 不是终态。准备失败可以直接返回 `ext:stream_error` 或 `ext:request_cancelled`；流式增量最终以 `ext:stream_done`、`ext:stream_error` 或 `ext:request_cancelled` 之一收尾。续聊成功必须报告与准备时相同的精确 URL。
-- **网页额度**：扩展只观察可见的输入卡片额度条，以 `quota: { reached: boolean, resetAt?: number }` 上报，不传页面文案。`resetAt` 是可确认的本地重置时刻（Unix 毫秒）。正常回复仍按原终态成功完成并保存检查点；观察到额满时可在终态同帧携带 `quota`，网关先记录后结束本轮，不取消在途回复。切离页面、普通加载、断连或重置时刻已过均不解封；仅在同一受管 Profile 的可用输入区确认额度条消失并上报 `access: "ready"` 和 `quota.reached: false` 时恢复。`gw:prepare_chat` 到达时，后台在导航或刷新前向当前内容脚本实时查询一次额度；目标页已是当前页时不刷新，导航后在确认页面就绪后再等约 2 秒复查一次（上一轮结束 5 秒内的请求同样复查）；查到额满就直接返回 `429 rate_limit_exceeded`，不进入派发。
+- **网页额度**：扩展只观察可见的输入卡片额度条，以 `quota: { reached: boolean, resetAt?: number }` 上报，不传页面文案。`resetAt` 是可确认的本地重置时刻（Unix 毫秒）。正常回复仍按原终态成功完成并保存检查点；观察到额满时可在终态同帧携带 `quota`，网关先记录后结束本轮，不取消在途回复。切离页面、普通加载、断连或重置时刻已过均不解封；仅在受管浏览器中的可用输入区确认额度条消失并上报 `access: "ready"` 和 `quota.reached: false` 时恢复。`gw:prepare_chat` 到达时，后台在导航或刷新前向当前内容脚本实时查询一次额度；目标页已是当前页时不刷新，导航后在确认页面就绪后再等约 2 秒复查一次（上一轮结束 5 秒内的请求同样复查）；查到额满就直接返回 `429 rate_limit_exceeded`，不进入派发。
 
 | 方向 / 消息 `type` | 载荷字段定义（`?` 表示可选省略） |
 | :--- | :--- |
-| **E→G `ext:hello`** | `protocol: 1`, `env: "prod" \| "dev"`, `instanceId: string`, `profileId: string`, `pairingKey: string`, `capabilities: string[]`（`singleTabText`, `resumeConversations`） |
+| **E→G `ext:hello`** | `protocol: 1`, `env: "prod" \| "dev"`, `instanceId: string`, `pairingKey: string`, `capabilities: string[]`（`singleTabText`, `resumeConversations`） |
 | **G→E `gw:hello_ack`** | `connectionId: string`, `capabilities: string[]`（确认支持的能力）, `limits: { maxConcurrency, maxQueued, maxWarmTabs, maxChatBytes, maxReplyBytes, queueTimeoutMs, runTimeoutMs }` |
 | **G→E `gw:get_status`** | 无额外字段（主动查询当前标签页状态） |
 | **E→G `ext:status`** | `access: "unknown" \| "ready" \| "login_required" \| "restricted"`, `quota?: { reached: boolean, resetAt?: number }`, `availableModels?: string[]`, `tabs: { id: number, state: "opening" \| "idle" \| "leased", conversationUrl?: string }[]`（当前最多一项） |
@@ -263,7 +260,7 @@ PRAGMA busy_timeout = 5000;
 
 ### 6.4 受管浏览器窗口状态机与无缝后台切换
 
-托管浏览器的窗口可见性由 `internal/platform` 统一维护，**`hidden` 与 `visible` 状态之间的切换必须基于同一浏览器进程的操作系统窗口句柄（显示或移出屏幕/隐藏）完成，严禁重启浏览器进程**，以防止中断在途请求或丢失预热标签页状态。
+托管浏览器的窗口可见性由 `internal/browser` 统一维护，**`hidden` 与 `visible` 状态之间的切换必须基于同一浏览器进程的操作系统窗口句柄（显示或移出屏幕/隐藏）完成，严禁重启浏览器进程**，以防止中断在途请求或丢失预热标签页状态。
 
 ```text
 stopped ──(启动登录/配置)──► login_visible ──(检测到 access: "ready")──► hidden
@@ -305,7 +302,10 @@ stopped ──(启动登录/配置)──► login_visible ──(检测到 acce
 | **503** | `server_error` | `extension_unavailable`、`extension_disconnected`、`gemini_tab_unavailable`、`gemini_ui_unavailable`、`gemini_attachment_upload_failed` |
 | **504** | `server_error` | `bridge_queue_timeout`、`gemini_reply_timeout`、`gemini_reply_unavailable` |
 
-### 7.3 终端诊断日志
+### 7.3 本地诊断日志
 
+- 每个环境使用独立的 `GeminiTab2API/<模式>/logs/` 目录。`gateway.log` 最多写入 5 MiB，轮转后保留 `gateway.1.log` 和 `gateway.2.log` 两份备份。无法创建或写入文件时，服务仍继续运行，当前进程可查询内存记录。
+- 控制面板调用 `RecentLogs()` 获取包含上次运行在内的最近 500 条记录，按写入时间从旧到新排列。每条记录包含 RFC 3339 格式的 `time`、级别 `level`（`INFO`、`WARN`、`ERROR`）与事件文本 `message`。`OpenLogDir()` 仅打开当前环境的日志目录，不接收路径。
+- 记录 `app event=...` 与 `gateway event=...` 事件，包括启动、安装 Chromium、网关运行和退出。启动失败只记录失败阶段，不保存原始错误文本或 HTTP 服务内部异常。
 - 用网关生成的 `request_id` 关联排队、扩展任务和 `event=chat_end`；客户端自动重试会有新的 ID。终态记录路由结果、阶段、耗时和 `outcome`。错误写出前记录 `error_code`；`status` 表示逻辑 API 状态，`sse_started=true` 时 HTTP 状态可能已是 200，不能据此判定成功。`checkpoint` 区分 `not_attempted`（未进入保存或无回调）、`saved`、`skipped_no_url`（缺少精确 URL）和 `failed`。
 - 扩展事件只记录握手结果、访问状态变化、断开和取消收敛等，不记每次心跳或流式增量。扩展错误只记录受控错误码，已知码与固定消息完全匹配时附上固定诊断标签；网关工具解析错误保留固定理由。不写入请求或回复正文、凭据、工具参数、附件信息明文或完整会话 URL；`request_log` 仍为后续设计。

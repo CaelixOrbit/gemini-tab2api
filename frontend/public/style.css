@@ -419,7 +419,7 @@ svg { flex: none; }
 
 @keyframes spin { to { transform: rotate(360deg); } }
 
-.chain-row, .browser-instance, .preference-row {
+.chain-row, .browser-instance {
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -570,34 +570,6 @@ svg { flex: none; }
 
 .pill .status-dot { width: 6px; height: 6px; }
 
-.preference-row {
-  margin-top: 13px;
-  padding-top: 13px;
-  border-top: 1px solid var(--line);
-}
-
-.preference-row h3 {
-  color: var(--secondary);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.preference-row p {
-  margin-top: 2px;
-  color: var(--muted);
-  font-size: 11px;
-}
-
-.preference-value {
-  flex: none;
-  padding: 5px 9px;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  background: var(--control);
-  color: var(--secondary);
-  font-size: 11.5px;
-}
-
 .readout label {
   display: flex;
   align-items: center;
@@ -659,6 +631,67 @@ svg { flex: none; }
   overflow: hidden;
   clip-path: inset(50%);
   white-space: nowrap;
+}
+
+.log-actions, .log-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.log-filters {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.log-filters input, .log-filters select {
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--field);
+  color: var(--text);
+  padding: 6px 8px;
+  font: inherit;
+  height: 32px;
+}
+
+.log-filters input { flex: 1; min-width: 100px; }
+
+.log-empty, .log-failure {
+  margin-top: 14px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.log-failure { color: var(--error); }
+
+.log-list {
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+  max-height: max(160px, calc(100vh - 240px));
+  overflow: auto;
+  scrollbar-width: thin;
+  font-size: 12px;
+  line-height: 1.6;
+  border-top: 1px solid var(--line);
+}
+
+.log-list li {
+  display: grid;
+  grid-template-columns: auto 5ch minmax(0, 1fr);
+  gap: 12px;
+  padding: 8px 0;
+}
+
+.log-list li + li { border-top: 1px solid var(--line); }
+.log-list time { color: var(--muted); font-variant-numeric: tabular-nums; }
+.log-list strong { color: var(--tone); font-size: 11px; }
+.log-list code { white-space: pre-wrap; }
+
+@media (max-width: 710px) {
+  .log-list li { grid-template-columns: auto 1fr; row-gap: 2px; }
+  .log-list code { grid-column: 1 / -1; }
 }
 
 @media (max-width: 710px) {

@@ -5,8 +5,9 @@ import (
 	"errors"
 	"sync"
 
+	"github.com/CaelixOrbit/gemini-tab2api/internal/browser"
 	"github.com/CaelixOrbit/gemini-tab2api/internal/gateway"
-	"github.com/CaelixOrbit/gemini-tab2api/internal/platform"
+	"github.com/CaelixOrbit/gemini-tab2api/internal/logs"
 )
 
 // Status is the state the desktop window can display. The API key stays in Go.
@@ -15,7 +16,6 @@ type Status struct {
 	Mode                  string `json:"mode"`
 	Version               string `json:"version"`
 	Address               string `json:"address"`
-	Browser               string `json:"browser"`
 	ChromiumSystem        bool   `json:"chromiumSystem"`
 	ChromiumInstall       string `json:"chromiumInstall"`
 	ChromiumProgress      int    `json:"chromiumProgress"`
@@ -33,10 +33,11 @@ type Session struct {
 	mu               sync.Mutex
 	status           Status
 	server           *gateway.Server
-	browser          *platform.ManagedBrowser
+	browser          *browser.ManagedBrowser
 	apiKey           string
 	visibilityChosen bool
 	installRequest   chan struct{}
+	journal          *logs.Store
 }
 
 func NewSession(mode, version string, browserWindowControls, closeToTray bool) *Session {
@@ -44,15 +45,21 @@ func NewSession(mode, version string, browserWindowControls, closeToTray bool) *
 		State:                 "starting",
 		Mode:                  mode,
 		Version:               version,
-		ChromiumSystem:        platform.ChromiumSystem,
+		ChromiumSystem:        browser.ChromiumSystem,
 		BrowserWindowControls: browserWindowControls,
 		CloseToTray:           closeToTray,
 	}}
 }
 
+func (s *Session) SetLogs(journal *logs.Store) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.journal = journal
+}
+
 // EnsureChromium pauses startup until the user requests installation.
 func (s *Session) EnsureChromium(ctx context.Context, dataDir string) (string, error) {
-	path, err := platform.ChromiumPath(dataDir)
+	path, err := browser.ChromiumPath(dataDir)
 	if err != nil || path != "" {
 		return path, err
 	}
@@ -73,26 +80,31 @@ func (s *Session) EnsureChromium(ctx context.Context, dataDir string) (string, e
 		case <-request:
 		}
 
-		err = platform.InstallChromium(ctx, dataDir, func(percent int) {
+		s.journal.Logger.Print("app event=chromium_install_started")
+		err = browser.InstallChromium(ctx, dataDir, func(percent int) {
 			s.mu.Lock()
 			s.status.ChromiumProgress = percent
 			s.mu.Unlock()
 		})
 		if ctx.Err() != nil {
+			s.journal.Logger.Print("app event=chromium_install_cancelled")
 			return "", ctx.Err()
 		}
 		if err == nil {
-			path, err = platform.ChromiumPath(dataDir)
+			path, err = browser.ChromiumPath(dataDir)
 			if err == nil && path == "" {
 				err = errors.New("未找到 Chromium，请检查安装结果后重试")
 			}
 		}
-		if err == nil {
-			s.mu.Lock()
-			s.status.ChromiumInstall = ""
-			s.mu.Unlock()
-			return path, nil
+		if err != nil {
+			s.journal.Logger.Print("app event=chromium_install_failed")
+			continue
 		}
+		s.journal.Logger.Print("app event=chromium_install_completed")
+		s.mu.Lock()
+		s.status.ChromiumInstall = ""
+		s.mu.Unlock()
+		return path, nil
 	}
 }
 
@@ -105,11 +117,10 @@ func (s *Session) GatewayStarted(server *gateway.Server, address, apiKey, extens
 	s.status.ExtensionPath = extensionPath
 }
 
-func (s *Session) BrowserStarted(browser *platform.ManagedBrowser) {
+func (s *Session) BrowserStarted(managed *browser.ManagedBrowser) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.browser = browser
-	s.status.Browser = platform.BrowserChromium
+	s.browser = managed
 	s.status.BrowserVisible = s.status.BrowserWindowControls
 	s.status.BrowserAvailable = true
 }
@@ -148,11 +159,34 @@ func (s *Session) Finish(err error) {
 type Service struct {
 	session  *Session
 	copyText func(string) bool
+	openDir  func(string) error
 	quit     func()
 }
 
-func NewService(session *Session, copyText func(string) bool, quit func()) *Service {
-	return &Service{session: session, copyText: copyText, quit: quit}
+func NewService(session *Session, copyText func(string) bool, openDir func(string) error, quit func()) *Service {
+	return &Service{session: session, copyText: copyText, openDir: openDir, quit: quit}
+}
+
+func (s *Service) journal() *logs.Store {
+	s.session.mu.Lock()
+	defer s.session.mu.Unlock()
+	return s.session.journal
+}
+
+func (s *Service) RecentLogs() []logs.Entry {
+	journal := s.journal()
+	if journal == nil {
+		return []logs.Entry{}
+	}
+	return journal.Recent()
+}
+
+func (s *Service) OpenLogDir() error {
+	journal := s.journal()
+	if journal == nil || s.openDir(journal.Dir) != nil {
+		return errors.New("无法打开应用日志目录")
+	}
+	return nil
 }
 
 func (s *Service) Status() Status {

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"regexp"
 	"slices"
 	"time"
 
@@ -21,12 +20,7 @@ const (
 	pingInterval     = 20 * time.Second
 	idleTimeout      = 60 * time.Second
 	abortGrace       = 5 * time.Second
-
-	resumeCapability = "resumeConversations"
-	geminiAppURL     = "https://gemini.google.com/app"
 )
-
-var geminiConversationURL = regexp.MustCompile(`^https://gemini\.google\.com/app/[A-Za-z0-9_-]+$`)
 
 type extension struct {
 	id                  string
@@ -44,88 +38,6 @@ type extension struct {
 	lastPong     time.Time
 	queue        []chan struct{}
 	runs         map[string]*chatRun
-}
-
-type chatRun struct {
-	id       string
-	prepared chan string
-	deltas   chan string
-	done     chan struct{}
-	discard  chan struct{}
-	result   extensionMessage
-}
-
-func (e *extension) beginLocked(requestID string) *chatRun {
-	run := &chatRun{
-		id: requestID, prepared: make(chan string, 1), deltas: make(chan string, 16), done: make(chan struct{}), discard: make(chan struct{}),
-	}
-	e.runs[requestID] = run
-	return run
-}
-
-func (e *extension) wakeNextLocked() {
-	if len(e.runs) < e.maxConcurrency && len(e.queue) != 0 {
-		select {
-		case e.queue[0] <- struct{}{}:
-		default:
-		}
-	}
-}
-
-func (r *chatRun) finished() bool {
-	select {
-	case <-r.done:
-		return true
-	default:
-		return false
-	}
-}
-
-type extensionHello struct {
-	Type         string   `json:"type"`
-	Protocol     int      `json:"protocol"`
-	Env          string   `json:"env"`
-	InstanceID   string   `json:"instanceId"`
-	ProfileID    string   `json:"profileId"`
-	PairingKey   string   `json:"pairingKey"`
-	Capabilities []string `json:"capabilities"`
-}
-
-type prepareTask struct {
-	Type            string `json:"type"`
-	RequestID       string `json:"requestId"`
-	ConversationURL string `json:"conversationUrl,omitempty"`
-}
-
-type chatTask struct {
-	Type            string       `json:"type"`
-	RequestID       string       `json:"requestId"`
-	Model           string       `json:"model"`
-	ReasoningEffort string       `json:"reasoningEffort"`
-	Prompt          string       `json:"prompt"`
-	Attachments     []attachment `json:"attachments,omitempty"`
-	ConversationURL string       `json:"conversationUrl"`
-}
-
-type quotaStatus struct {
-	Reached *bool `json:"reached"`
-	ResetAt int64 `json:"resetAt"`
-}
-
-type extensionMessage struct {
-	Type            string       `json:"type"`
-	Nonce           *uint64      `json:"nonce"`
-	Access          string       `json:"access"`
-	Quota           *quotaStatus `json:"quota"`
-	AvailableModels []string     `json:"availableModels"`
-	RequestID       string       `json:"requestId"`
-	ConversationURL string       `json:"conversationUrl"`
-	Channel         string       `json:"channel"`
-	Delta           string       `json:"delta"`
-	Code            string       `json:"code"`
-	Message         string       `json:"message"`
-	HTTPStatus      int          `json:"httpStatus"`
-	RetryAfterSec   int          `json:"retryAfterSec"`
 }
 
 func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
@@ -174,7 +86,7 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 	case hello.Env != s.opts.Env:
 		reject("environment_mismatch")
 		return
-	case hello.InstanceID != s.opts.InstanceID || hello.ProfileID != s.opts.ProfileID:
+	case hello.InstanceID != s.opts.InstanceID:
 		reject("identity_mismatch")
 		return
 	case s.opts.PairingKey == "" || subtle.ConstantTimeCompare([]byte(hello.PairingKey), []byte(s.opts.PairingKey)) != 1:
@@ -233,6 +145,11 @@ func (s *Server) serveWS(w http.ResponseWriter, r *http.Request) {
 	s.paired.Do(func() { first = true })
 	s.opts.Logger.Printf("gateway event=extension_connected connection_id=%s reconnect=%t replaced=%t resume=%t", ext.id, !first, replaced, resumable)
 
+	disconnectReason = s.readMessages(ext)
+}
+
+func (s *Server) readMessages(ext *extension) (disconnectReason string) {
+	ctx, conn := ext.ctx, ext.conn
 	for {
 		kind, data, err := conn.Read(ctx)
 		if err != nil {
@@ -271,125 +188,6 @@ func (e *extension) write(ctx context.Context, msg any) error {
 		return err
 	}
 	return e.conn.Write(ctx, websocket.MessageText, data)
-}
-
-func (s *Server) updateQuotaLocked(quota *quotaStatus, ready bool) {
-	if quota == nil || quota.Reached == nil {
-		return
-	}
-	if *quota.Reached {
-		s.quota = quota
-	} else if ready {
-		s.quota = nil
-	}
-}
-
-func (s *Server) updateExtensionStatus(ext *extension, msg extensionMessage) {
-	switch msg.Access {
-	case "unknown", "ready", "login_required", "restricted":
-	default:
-		return
-	}
-	s.mu.Lock()
-	if s.active != ext {
-		s.mu.Unlock()
-		return
-	}
-	previous := ext.access
-	ext.access, ext.models = msg.Access, msg.AvailableModels
-	s.updateQuotaLocked(msg.Quota, msg.Access == "ready")
-	s.mu.Unlock()
-	if previous != msg.Access {
-		s.opts.Logger.Printf("gateway event=extension_access connection_id=%s from=%s to=%s", ext.id, previous, msg.Access)
-	}
-}
-
-func (s *Server) dispatch(ext *extension, msg extensionMessage) *chatRun {
-	if msg.Type == "ext:status" {
-		s.updateExtensionStatus(ext, msg)
-		return nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.active != ext {
-		return nil
-	}
-	switch msg.Type {
-	case "ext:pong":
-		if ext.pendingNonce != 0 && msg.Nonce != nil && *msg.Nonce == ext.pendingNonce {
-			ext.pendingNonce = 0
-			ext.lastPong = time.Now()
-		}
-	case "ext:chat_ready", "ext:stream_delta", "ext:stream_done", "ext:stream_error", "ext:request_cancelled":
-		run := ext.runs[msg.RequestID]
-		if run == nil || run.finished() {
-			return nil
-		}
-		if msg.Type == "ext:chat_ready" {
-			select {
-			case run.prepared <- msg.ConversationURL:
-			default:
-			}
-			return nil
-		}
-		if msg.Type == "ext:stream_delta" {
-			if msg.Channel != "text" && msg.Channel != "thinking" {
-				return nil
-			}
-			if msg.Channel == "text" && msg.Delta != "" {
-				return run
-			}
-			return nil
-		}
-		s.updateQuotaLocked(msg.Quota, false)
-		run.result = msg
-		close(run.done)
-	default:
-		return nil
-	}
-	return nil
-}
-
-func (r *chatRun) prepareFailure() *apiError {
-	if r.result.Type == "ext:stream_error" {
-		return r.result.apiError()
-	}
-	reason := "extension_ended_prepare"
-	if r.result.Type == "ext:request_cancelled" {
-		reason = "extension_cancelled"
-	}
-	return newAPIError(http.StatusServiceUnavailable, "gemini_tab_unavailable", "The extension did not prepare the Gemini tab.").withDiagnostic(reason)
-}
-
-func (s *Server) prepareChat(ctx context.Context, ext *extension, run *chatRun, target string) (string, *apiError) {
-	writeCtx, cancel := context.WithTimeout(ext.ctx, wsWriteTimeout)
-	err := ext.write(writeCtx, prepareTask{Type: "gw:prepare_chat", RequestID: run.id, ConversationURL: target})
-	cancel()
-	if err != nil {
-		s.disconnect(ext)
-		return "", extensionDisconnected.withDiagnostic("prepare_write_failed")
-	}
-
-	timer := time.NewTimer(prepareTimeout)
-	defer timer.Stop()
-	select {
-	case url := <-run.prepared:
-		if run.finished() {
-			return "", run.prepareFailure()
-		}
-		if url == geminiAppURL || (target != "" && url == target) {
-			return url, nil
-		}
-		return "", newAPIError(http.StatusServiceUnavailable, "gemini_tab_unavailable", "The extension did not confirm the requested Gemini page or a blank conversation.").withDiagnostic("target_not_confirmed")
-	case <-run.done:
-		return "", run.prepareFailure()
-	case <-ctx.Done():
-		return "", nil
-	case <-ext.ctx.Done():
-		return "", extensionDisconnected
-	case <-timer.C:
-		return "", newAPIError(http.StatusGatewayTimeout, "gemini_prepare_timeout", "Gemini did not confirm a page before the preparation deadline.")
-	}
 }
 
 func (s *Server) heartbeat(ext *extension) {
@@ -434,34 +232,6 @@ func (s *Server) heartbeat(ext *extension) {
 				}
 				return
 			}
-		}
-	}
-}
-
-func (s *Server) abortAndRelease(ext *extension, run *chatRun) {
-	defer s.release(ext, run)
-	close(run.discard)
-	if run.finished() || ext.ctx.Err() != nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(ext.ctx, abortGrace)
-	defer cancel()
-	if ext.write(ctx, map[string]string{"type": "gw:abort_request", "requestId": run.id}) != nil {
-		s.disconnect(ext)
-		s.opts.Logger.Printf("gateway event=chat_abort_failed request_id=%s connection_id=%s reason=abort_write_failed", run.id, ext.id)
-		return
-	}
-	select {
-	case <-run.done:
-		s.opts.Logger.Printf("gateway event=chat_abort_settled request_id=%s connection_id=%s", run.id, ext.id)
-	case <-ctx.Done():
-		if !run.finished() {
-			reason := "extension_disconnected"
-			if ctx.Err() == context.DeadlineExceeded {
-				reason = "abort_timeout"
-			}
-			s.disconnect(ext)
-			s.opts.Logger.Printf("gateway event=chat_abort_failed request_id=%s connection_id=%s reason=%s", run.id, ext.id, reason)
 		}
 	}
 }

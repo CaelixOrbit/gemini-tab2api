@@ -1,0 +1,148 @@
+import type { Browser } from 'wxt/browser';
+import * as dom from './gemini-dom';
+import { isReplyText } from './process-session';
+import { ReplyBuffer } from './reply-buffer';
+import { isSuccess, NET_SOURCE, type EndReason, type NetMessage, type RunChat, type Transport } from './protocol';
+
+type Port = Browser.runtime.Port;
+type Capture = { transport: Transport; ended?: boolean };
+export type Run = {
+  requestId: string;
+  port: Port;
+  controller: AbortController;
+  reply: ReplyBuffer;
+  submittedAt?: number;
+  snapshotAt?: number;
+  loadedAt?: number;
+  lastNetworkId: number;
+  candidates: Map<number, Capture>;
+  pending: Map<number, { transport: Transport; startedAt: number }>;
+  slowAbort: boolean;
+  capture?: Capture;
+  failure?: { error: dom.GeminiError; at: number };
+  stats: {
+    requests: number;
+    early: number;
+    accepted: number;
+    snapshots: number;
+    texts: number;
+    sent: number;
+    sawStop: boolean;
+    earlyOffsetsMs: number[];
+    droppedSnapshots: number;
+    rejectedTexts: number;
+    ends: { reason: EndReason; httpStatus?: number }[];
+    pending: number;
+    pendingOffsets: number[];
+    createdAt: number;
+  };
+};
+
+export function createRun(message: RunChat, connection: Port): Run {
+  return {
+    requestId: message.requestId, port: connection, controller: new AbortController(),
+    reply: new ReplyBuffer(), lastNetworkId: 0, candidates: new Map(), pending: new Map(),
+    slowAbort: message.env === 'dev',
+    stats: {
+      requests: 0, early: 0, accepted: 0, snapshots: 0, texts: 0, sent: 0,
+      sawStop: false, earlyOffsetsMs: [], droppedSnapshots: 0, rejectedTexts: 0, ends: [],
+      pending: 0, pendingOffsets: [], createdAt: performance.now(),
+    },
+  };
+}
+
+export function markSubmitted(run: Run, submittedAt: number) {
+  run.submittedAt = submittedAt;
+  for (const [id, entry] of run.pending) {
+    if (entry.startedAt >= submittedAt - 2_000) {
+      run.candidates.set(id, { transport: entry.transport });
+      if (id > run.lastNetworkId) run.lastNetworkId = id;
+      run.stats.accepted++;
+    }
+  }
+  run.pending.clear();
+}
+
+function transportError({ reason, httpStatus }: Extract<NetMessage, { phase: 'end' }>): dom.GeminiError {
+  if (httpStatus !== undefined && !isSuccess(httpStatus)) {
+    if (httpStatus === 401) return dom.loginError();
+    if (httpStatus === 403) return new dom.GeminiError('gemini_access_denied', 'Gemini denied the request.', 403);
+    if (httpStatus === 429) return new dom.GeminiError('rate_limit_exceeded', 'Gemini is rate limiting requests.', 429);
+    return new dom.GeminiError('gemini_rpc_error', 'Gemini returned an unsuccessful response.', 502);
+  }
+  if (reason === 'timeout') return new dom.GeminiError('gemini_reply_timeout', 'The Gemini network response timed out.', 504);
+  return new dom.GeminiError('gemini_rpc_error', 'The Gemini reply transport was interrupted.', 502);
+}
+
+export function observeReplies(current: () => Run | undefined, delta: (run: Run, text: string) => void) {
+  window.addEventListener('message', (event: MessageEvent<NetMessage | null>) => {
+    if (event.source !== window || event.origin !== location.origin) return;
+    const data = event.data;
+    const run = current();
+    if (data?.source !== NET_SOURCE || data.endpoint !== 'process_session' || !run ||
+        run.controller.signal.aborted ||
+        !Number.isSafeInteger(data.id) || data.id <= 0 || (data.transport !== 'fetch' && data.transport !== 'xhr')) return;
+    if (run.submittedAt === undefined) {
+      if (data.phase === 'request') {
+        run.stats.pending++;
+        if (run.stats.pendingOffsets.length < 5) run.stats.pendingOffsets.push(Math.round(performance.now() - run.stats.createdAt));
+        if (Number.isFinite(data.startedAt)) run.pending.set(data.id, { transport: data.transport, startedAt: data.startedAt });
+      }
+      return;
+    }
+    if (data.phase === 'request') {
+      run.stats.requests++;
+      if (Number.isFinite(data.startedAt) && data.startedAt < run.submittedAt) {
+        run.stats.early++;
+        if (run.stats.earlyOffsetsMs.length < 5) run.stats.earlyOffsetsMs.push(Math.round(data.startedAt - run.submittedAt));
+      }
+      if (!run.capture && Number.isFinite(data.startedAt) && data.startedAt >= run.submittedAt && data.id > run.lastNetworkId) {
+        run.lastNetworkId = data.id;
+        run.candidates.set(data.id, { transport: data.transport });
+        run.stats.accepted++;
+        run.failure = undefined;
+      }
+      return;
+    }
+    const capture = run.candidates.get(data.id);
+    if (!capture || capture.transport !== data.transport || capture.ended || (run.capture && run.capture !== capture)) {
+      if (data.phase === 'snapshot') run.stats.droppedSnapshots++;
+      return;
+    }
+    if (data.phase === 'snapshot' && typeof data.text === 'string') {
+      run.stats.snapshots++;
+      if (isReplyText(data.text)) {
+        run.stats.texts++;
+        run.capture = capture;
+        run.failure = undefined;
+        const previous = run.reply.text;
+        delta(run, run.reply.push(data.text));
+        if (run.reply.text !== previous) run.snapshotAt = performance.now();
+      } else run.stats.rejectedTexts++;
+    } else if (data.phase === 'end') {
+      capture.ended = true;
+      run.candidates.delete(data.id);
+      const { reason, httpStatus } = data;
+      if (run.stats.ends.length < 5 && (reason === 'load' || reason === 'error' || reason === 'abort' || reason === 'timeout')) {
+        run.stats.ends.push({ reason, httpStatus: Number.isInteger(httpStatus) ? httpStatus : undefined });
+      }
+      if (!run.capture) {
+        if (!run.slowAbort && data.reason === 'abort' && run.candidates.size === 0) {
+          run.failure = {
+            error: new dom.GeminiError('gemini_reply_unavailable', 'Gemini ended the reply stream before any text arrived.', 504),
+            at: performance.now(),
+          };
+        }
+        return;
+      }
+      if (data.httpStatus === undefined || isSuccess(data.httpStatus)) {
+        if (data.reason === 'abort') return;
+        if (data.reason === 'load') {
+          run.loadedAt = performance.now();
+          return;
+        }
+      }
+      run.failure = { error: transportError(data), at: performance.now() };
+    }
+  });
+}

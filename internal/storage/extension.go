@@ -10,7 +10,6 @@ type BridgeBootstrap struct {
 	Protocol   int    `json:"protocol"`
 	Env        string `json:"env"`
 	InstanceID string `json:"instanceId"`
-	ProfileID  string `json:"profileId"`
 	WSURL      string `json:"wsUrl"`
 	PairingKey string `json:"pairingKey"`
 }

@@ -13,40 +13,29 @@ import (
 )
 
 type Config struct {
-	SchemaVersion           int    `json:"schema_version"`
-	ListenHost              string `json:"listen_host"`
-	Port                    int    `json:"port"`
-	APIKey                  string `json:"api_key"`
-	BrowserMode             string `json:"browser_mode"`
-	StartOnLogin            bool   `json:"start_on_login"`
-	MaxConcurrency          int    `json:"max_concurrency"`
-	MaxQueued               int    `json:"max_queued"`
-	MaxWarmTabs             int    `json:"max_warm_tabs"`
-	QueueTimeoutMs          int    `json:"queue_timeout_ms"`
-	RunTimeoutMs            int    `json:"run_timeout_ms"`
-	DefaultModel            string `json:"default_model"`
-	DefaultEffort           string `json:"default_effort"`
-	MaxInlinePromptBytes    int    `json:"max_inline_prompt_bytes"`
-	MaxContextSize          int    `json:"max_context_size"`
-	RequestLogRetentionDays int    `json:"request_log_retention_days"`
+	Port           int    `json:"port"`
+	APIKey         string `json:"api_key"`
+	BrowserMode    string `json:"browser_mode"`
+	MaxConcurrency int    `json:"max_concurrency"`
+	MaxQueued      int    `json:"max_queued"`
+	MaxWarmTabs    int    `json:"max_warm_tabs"`
+	QueueTimeoutMs int    `json:"queue_timeout_ms"`
+	RunTimeoutMs   int    `json:"run_timeout_ms"`
+	DefaultModel   string `json:"default_model"`
+	DefaultEffort  string `json:"default_effort"`
 }
 
 func LoadOrCreateConfig(e env.Env) (Config, error) {
 	cfg := Config{
-		SchemaVersion:           1,
-		ListenHost:              "127.0.0.1",
-		Port:                    e.DefaultPort,
-		BrowserMode:             "hidden",
-		MaxConcurrency:          6,
-		MaxQueued:               6,
-		MaxWarmTabs:             8,
-		QueueTimeoutMs:          30000,
-		RunTimeoutMs:            330000,
-		DefaultModel:            "gemini-4-neon",
-		DefaultEffort:           "high",
-		MaxInlinePromptBytes:    128000,
-		MaxContextSize:          800000,
-		RequestLogRetentionDays: 30,
+		Port:           e.DefaultPort,
+		BrowserMode:    "hidden",
+		MaxConcurrency: 6,
+		MaxQueued:      6,
+		MaxWarmTabs:    8,
+		QueueTimeoutMs: 30000,
+		RunTimeoutMs:   330000,
+		DefaultModel:   "gemini-4-neon",
+		DefaultEffort:  "high",
 	}
 	data, err := os.ReadFile(e.ConfigPath)
 	switch {

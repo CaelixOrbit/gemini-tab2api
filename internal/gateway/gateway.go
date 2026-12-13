@@ -25,7 +25,6 @@ type Options struct {
 	DB              *storage.DB
 	Env             string
 	InstanceID      string
-	ProfileID       string
 	PairingKey      string
 	ExtensionOrigin string
 	ListenHost      string

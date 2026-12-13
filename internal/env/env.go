@@ -11,18 +11,16 @@ const (
 	ModeDev         = "dev"
 	DefaultPortProd = 18765
 	DefaultPortDev  = 28765
-	AppDirName      = "GeminiTab2API"
 )
 
 type Env struct {
 	Mode         string
-	IsDev        bool
 	DefaultPort  int
 	DataDir      string
 	ConfigPath   string
 	DBPath       string
 	ExtensionDir string
-	ProfilesDir  string
+	ProfileDir   string
 	LockName     string
 }
 
@@ -35,16 +33,18 @@ func Resolve(dev bool) (Env, error) {
 	if dev {
 		mode, port = ModeDev, DefaultPortDev
 	}
-	dir := filepath.Join(root, AppDirName, mode)
+	dir, err := filepath.Abs(dataDir(root, mode))
+	if err != nil {
+		return Env{}, err
+	}
 	return Env{
 		Mode:         mode,
-		IsDev:        dev,
 		DefaultPort:  port,
 		DataDir:      dir,
 		ConfigPath:   filepath.Join(dir, "config.json"),
 		DBPath:       filepath.Join(dir, "state.sqlite3"),
 		ExtensionDir: filepath.Join(dir, "extension"),
-		ProfilesDir:  filepath.Join(dir, "profiles"),
+		ProfileDir:   filepath.Join(dir, "profile"),
 		LockName:     `Local\gemini-tab2api-` + mode,
 	}, nil
 }
@@ -77,15 +77,18 @@ func userDataDir() (string, error) {
 	}
 }
 
-func (e Env) ProfileDir(browser string) string {
-	return filepath.Join(e.ProfilesDir, browser)
+func dataDir(root, mode string) string {
+	return filepath.Join(root, "GeminiTab2API", mode)
 }
 
-func (e Env) EnsureDirs() error {
-	for _, dir := range []string{e.DataDir, e.ExtensionDir, e.ProfilesDir} {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			return err
-		}
+// UseSnapDirs places browser files within the Chromium snap's readable tree.
+func (e *Env) UseSnapDirs() error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
 	}
+	shared := dataDir(filepath.Join(home, "snap", "chromium", "common"), e.Mode)
+	e.ExtensionDir = filepath.Join(shared, "extension")
+	e.ProfileDir = filepath.Join(shared, "profile")
 	return nil
 }

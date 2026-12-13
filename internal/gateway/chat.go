@@ -1,0 +1,154 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+func (s *Server) runChat(ctx context.Context, w http.ResponseWriter, req *chatRequest, model, effort string, history chatHistory, diagnostic *chatDiagnostic) {
+	diagnostic.phase = "queue"
+	queueStart := time.Now()
+	ext, run, fault := s.acquire(ctx, diagnostic.requestID)
+	diagnostic.queueTime = time.Since(queueStart)
+	if fault != nil {
+		if ctx.Err() == nil {
+			diagnostic.reject(w, fault)
+		}
+		return
+	}
+	diagnostic.connectionID = ext.id
+	abort := false
+	defer func() {
+		if abort {
+			go s.abortAndRelease(ext, run)
+		} else {
+			s.release(ext, run)
+		}
+	}()
+	diagnostic.phase = "extension_ready"
+	select {
+	case <-ext.ready:
+	case <-ext.ctx.Done():
+		diagnostic.reject(w, extensionDisconnected)
+		return
+	case <-ctx.Done():
+		return
+	}
+
+	route, fault := s.lookupConversation(ctx, req.PromptCacheKey, history.prefixHash, diagnostic)
+	if fault != nil {
+		if ctx.Err() == nil {
+			diagnostic.reject(w, fault)
+		}
+		return
+	}
+	if route.targetURL != "" {
+		defer s.releaseURL(route.targetURL)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if fault := s.quotaError(); fault != nil {
+		diagnostic.phase = "quota"
+		diagnostic.reject(w, fault)
+		return
+	}
+	abort = true
+	diagnostic.phase = "prepare"
+	prepareStart := time.Now()
+	confirmedURL, fault := s.prepareChat(ctx, ext, run, route.targetURL)
+	diagnostic.prepareTime = time.Since(prepareStart)
+	if ctx.Err() != nil {
+		return
+	}
+	if fault != nil {
+		diagnostic.reject(w, fault)
+		return
+	}
+
+	resume, previous := route.confirm(confirmedURL, model, diagnostic)
+	diagnostic.phase = "pack"
+	prepared, fault := history.prompt(resume, run.id, previous)
+	if fault != nil {
+		diagnostic.reject(w, fault)
+		return
+	}
+	payload, _ := json.Marshal(chatTask{
+		Type: "gw:chat_request", RequestID: run.id, Model: model, ReasoningEffort: effort,
+		Prompt: prepared.text, Attachments: prepared.attachments, ConversationURL: confirmedURL,
+	})
+	if len(payload) > maxChatBytes {
+		diagnostic.reject(w, newAPIError(http.StatusRequestEntityTooLarge, "request_too_large", "The serialized chat request exceeds 64 MiB."))
+		return
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if run.finished() {
+		diagnostic.phase = "prepare"
+		diagnostic.reject(w, run.prepareFailure())
+		return
+	}
+	if fault := s.quotaError(); fault != nil {
+		diagnostic.phase = "quota"
+		diagnostic.reject(w, fault)
+		return
+	}
+	if resume {
+		diagnostic.phase = "checkpoint_invalidate"
+		if err := route.db.ForgetCheckpoint(ctx, confirmedURL); err != nil {
+			if ctx.Err() == nil {
+				diagnostic.reject(w, checkpointError)
+			}
+			return
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	diagnostic.phase = "dispatch"
+	dispatchStart := time.Now()
+	writeCtx, cancel := context.WithTimeout(ext.ctx, wsWriteTimeout)
+	err := ext.conn.Write(writeCtx, websocket.MessageText, payload)
+	cancel()
+	if err != nil {
+		s.disconnect(ext)
+		diagnostic.reject(w, extensionDisconnected.withDiagnostic("chat_write_failed"))
+		return
+	}
+	s.opts.Logger.Printf("gateway event=chat_dispatched request_id=%s connection_id=%s route=%s history_messages=%d prompt_chars=%d attachments=%d dispatch_ms=%d",
+		run.id, ext.id, diagnostic.route, history.messageCount, prepared.logicalChars, len(prepared.attachments), time.Since(dispatchStart).Milliseconds())
+
+	reply := &chatReply{
+		w: w, stream: req.Stream, includeUsage: req.StreamOptions.IncludeUsage,
+		promptTokens: estimateTokens(prepared.logicalChars),
+		response:     chatResponse{ID: "chatcmpl-" + run.id, Created: time.Now().Unix(), Model: model},
+	}
+	if resume {
+		reply.resumeURL = confirmedURL
+	}
+	route.bindCheckpoint(reply, history, model, effort, prepared.toolRefresh, diagnostic)
+	if prepared.tools != nil {
+		reply.parser = &toolCallParser{protocol: prepared.tools, tags: prepared.toolTags}
+	}
+	diagnostic.phase, diagnostic.reply = "reply", reply
+	fault, abort = s.relayChat(ctx, ext, run, reply)
+	if fault != nil {
+		if !fault.external && (fault.Code == "invalid_tool_call" || fault.Code == "tool_call_required") {
+			diagnostic.phase = "tool_parse"
+		}
+		diagnostic.end("error", "", fault)
+		if ctx.Err() == nil {
+			reply.fail(fault)
+		}
+	} else if reply.finishReason != "" {
+		diagnostic.end("success", reply.finishReason, nil)
+	} else if ctx.Err() == nil {
+		diagnostic.phase = "client_write"
+		diagnostic.end("error", "client_write_failed", nil)
+	}
+}
