@@ -311,7 +311,7 @@ func (m extensionMessage) apiError() *apiError {
 			status = http.StatusRequestEntityTooLarge
 		case "rate_limit_exceeded", "bridge_busy":
 			status = http.StatusTooManyRequests
-		case "extension_unavailable", "extension_disconnected", "gemini_tab_unavailable", "gemini_ui_unavailable", "gemini_attachment_upload_failed":
+		case "extension_unavailable", "extension_disconnected", "gemini_tab_unavailable", "gemini_ui_unavailable", "gemini_submit_unconfirmed", "gemini_attachment_upload_failed":
 			status = http.StatusServiceUnavailable
 		case "bridge_queue_timeout", "gemini_reply_timeout", "gemini_reply_unavailable":
 			status = http.StatusGatewayTimeout

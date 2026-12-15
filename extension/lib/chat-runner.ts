@@ -14,7 +14,7 @@ type Port = Browser.runtime.Port;
 const REPLY_TIMEOUT = 300_000;
 const SUBMIT_TIMEOUT = 12_000;
 const IDLE_STABILITY = 120;
-const UNCONFIRMED_FAILURE_GRACE = 1_000;
+const INTERRUPTED_IDLE_TIMEOUT = 5_000;
 
 function requireAppPage(expected: string) {
   if (dom.hasLoginPrompt()) throw dom.loginError();
@@ -23,9 +23,16 @@ function requireAppPage(expected: string) {
   }
 }
 
-async function waitForReply(run: Run, deadline: number, report: () => void, conversationUrl?: string): Promise<void> {
+async function waitForReply(
+  run: Run, deadline: number, report: () => void, draftCleared: () => boolean,
+  progress: (stage: ChatStage) => void, conversationUrl?: string,
+): Promise<void> {
   const signal = run.controller.signal;
   let idleSince: number | undefined;
+  let clearedSince: number | undefined;
+  let confirmed = false;
+  let interruptedIdle: { editor: HTMLElement; accepted: number; since: number } | undefined;
+  if (!run.capture) progress('confirm_submit');
   while (performance.now() < deadline) {
     signal.throwIfAborted();
     if (run.inconsistency) throw run.inconsistency;
@@ -35,15 +42,36 @@ async function waitForReply(run: Run, deadline: number, report: () => void, conv
     const generating = dom.isGenerating();
     if (generating) run.stats.sawStop = true;
     report();
-    if (run.failure && (run.capture || (!generating && now - run.failure.at >= UNCONFIRMED_FAILURE_GRACE))) {
-      throw run.failure.error;
+    if (!confirmed) {
+      // A candidate XHR can abort empty with the original draft still present.
+      // Never retry the click: a delayed submission could otherwise post twice.
+      if (!run.capture && !generating && draftCleared()) clearedSince ??= now;
+      else clearedSince = undefined;
+      if (run.capture || generating || (clearedSince !== undefined && now - clearedSince >= 300)) {
+        confirmed = true;
+        if (!run.capture) progress('wait_response');
+      } else {
+        dom.requireQuotaAvailable();
+        if (run.submittedAt !== undefined && now - run.submittedAt >= SUBMIT_TIMEOUT) {
+          throw new dom.GeminiError('gemini_submit_unconfirmed', 'Gemini did not confirm submission. The message was not sent again.', 503);
+        }
+      }
     }
-    // A click is not evidence that the page accepted a submission. Never
-    // repeat the click: a delayed network response could otherwise post twice.
-    if (run.submittedAt !== undefined && now - run.submittedAt >= SUBMIT_TIMEOUT &&
-        !run.stats.sawStop && !run.capture && !run.stats.accepted) {
-      dom.requireQuotaAvailable();
-      throw dom.uiError('Gemini did not confirm submission. The message was not sent again.');
+    if (run.failure) throw run.failure;
+    // In both environments, an empty abort alone is inconclusive. Require
+    // every candidate to have been interrupted AND a continuously idle editor.
+    const accepted = run.stats.accepted;
+    const editor = confirmed && !generating && !run.capture && accepted > 0 &&
+      run.interrupted === accepted && !run.candidates.size && isGeminiApp(location.href)
+      ? dom.readyEditor() : undefined;
+    if (!editor || dom.hasEditorDraft(editor)) {
+      interruptedIdle = undefined;
+    } else if (interruptedIdle?.editor !== editor || interruptedIdle.accepted !== accepted) {
+      // A stream can open and close entirely between two polling ticks.
+      interruptedIdle = { editor, accepted, since: now };
+    } else if (now - interruptedIdle.since >= INTERRUPTED_IDLE_TIMEOUT) {
+      dom.requireQuotaAvailable(editor);
+      throw new dom.GeminiError('gemini_reply_unavailable', 'All response streams were interrupted without reply text.', 504);
     }
     if (generating) {
       idleSince = undefined;
@@ -128,15 +156,14 @@ export function createChatRunner(
       progress(run, 'page_ready');
       dom.requireQuotaAvailable();
       requireAppPage(request.conversationUrl);
-      await submit(requestId, request.prompt, request.model, request.reasoningEffort, signal, () => {
+      const draftCleared = await submit(requestId, request.prompt, request.model, request.reasoningEffort, signal, () => {
         requireAppPage(request.conversationUrl);
         const submittedAt = performance.now();
         markSubmitted(run, submittedAt);
         if (attachments.length) deadline = submittedAt + REPLY_TIMEOUT;
       }, attachments, (stage) => progress(run, stage));
-      progress(run, 'wait_response');
       const resumeUrl = request.conversationUrl === GEMINI_APP ? undefined : request.conversationUrl;
-      await waitForReply(run, deadline, () => reportNetwork(run), resumeUrl);
+      await waitForReply(run, deadline, () => reportNetwork(run), draftCleared, stage => progress(run, stage), resumeUrl);
       signal.throwIfAborted();
       if (resumeUrl !== undefined) requireAppPage(resumeUrl);
       delta(run, run.reply.flush());

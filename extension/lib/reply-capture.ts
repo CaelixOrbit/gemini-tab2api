@@ -25,7 +25,8 @@ export type Run = {
   pending: Map<number, { transport: Transport; startedAt: number }>;
   slowAbort: boolean;
   capture?: Capture;
-  failure?: { error: dom.GeminiError; at: number };
+  failure?: dom.GeminiError;
+  interrupted: number;
   stats: {
     requests: number;
     early: number;
@@ -48,7 +49,7 @@ export function createRun(message: RunChat, connection: Port): Run {
   return {
     requestId: message.requestId, port: connection, controller: new AbortController(),
     network: new NetworkDiagnostic(), reply: new ReplyBuffer(message.stream ?? true), lastNetworkId: 0, candidates: new Map(), pending: new Map(),
-    slowAbort: message.env === 'dev',
+    slowAbort: message.env === 'dev', interrupted: 0,
     stats: {
       requests: 0, early: 0, accepted: 0, snapshots: 0, texts: 0, sent: 0,
       sawStop: false, earlyOffsetsMs: [], droppedSnapshots: 0, rejectedTexts: 0, ends: [],
@@ -118,6 +119,8 @@ export function observeReplies(
         run.stats.pending++;
         if (run.stats.pendingOffsets.length < 5) run.stats.pendingOffsets.push(Math.round(performance.now() - run.stats.createdAt));
         if (Number.isFinite(data.startedAt)) run.pending.set(data.id, { transport: data.transport, startedAt: data.startedAt });
+      } else if (data.phase === 'end' && run.pending.get(data.id)?.transport === data.transport) {
+        run.pending.delete(data.id);
       }
       return;
     }
@@ -172,12 +175,8 @@ export function observeReplies(
         run.stats.ends.push({ reason, httpStatus: Number.isInteger(httpStatus) ? httpStatus : undefined });
       }
       if (!run.capture) {
-        if (!run.slowAbort && data.reason === 'abort' && run.candidates.size === 0) {
-          run.failure = {
-            error: new dom.GeminiError('gemini_reply_unavailable', 'Gemini ended the reply stream before any text arrived.', 504),
-            at: performance.now(),
-          };
-        }
+        // An ordinary load, even with no decoded text, isn't an interruption.
+        if (data.reason === 'abort' || data.reason === 'error' || data.reason === 'timeout') run.interrupted++;
         return;
       }
       if (data.httpStatus === undefined || isSuccess(data.httpStatus)) {
@@ -187,7 +186,7 @@ export function observeReplies(
           return;
         }
       }
-      run.failure = { error: transportError(data), at: performance.now() };
+      run.failure = transportError(data);
     }
   });
 }

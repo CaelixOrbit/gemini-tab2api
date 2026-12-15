@@ -101,7 +101,7 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
    - 定位 `.ql-editor[contenteditable]` 所属输入区的上传组件与隐藏 `<input type="file">`（若分离为媒体与文档双控件，则按 MIME 自动分流）。
    - 通过 `DataTransfer` 挂载 `File` 列表并触发 `input` 与 `change` 事件，轮询核验预览卡片数量、文件名及缩略图就绪且无 loading 指示器（超时 `60 s`）。
 4. **文本注入与提交**：
-   - 确认输入框无残留草稿后写入文本，定位唯一可用发送按钮并触发点击。
+   - 确认输入框无残留草稿后写入文本，定位唯一可用发送按钮并触发点击。进入 `confirm_submit` 阶段，若 12 秒内未确认提交，返回 `503 gemini_submit_unconfirmed`，不自动重发。
 
 ### 3.2 MAIN Hook 响应旁读与流解析
 
@@ -123,6 +123,8 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 - **最终快照**：流式请求正常完成时通过 `flush()` 释放未发送的剩余文本。非流式请求不发送中间版本，仅在完成时使用最终正文快照，避免将不同版本的片段拼接到一起。
 
 ### 3.4 完成判定条件
+
+若消息已确认发送，所有候选响应流都在取得有效正文前中断，且页面连续空闲 5 秒、期间没有新候选流，扩展会提前结束等待，返回 `504 gemini_reply_unavailable`，日志原因记为 `empty_stream_interrupted`。这项判断不改变其他超时设置，也不会自动重发。
 
 仅信任原始网络流作为正文来源，不抓取网页渲染后的 DOM 文本。当 `processSession` 已获得有效正文快照，页面停止生成按钮消失进入 `idle` 状态，且已观测到传输 `load` 或停止按钮出现过，经过 `120 ms` 轻量防抖确认稳定后执行 `flush` 并结束本轮生成；若超时仍未捕获到有效网络输出，直接收敛报错（`gemini_reply_timeout` / `gemini_reply_unavailable`）。
 
@@ -242,7 +244,7 @@ PRAGMA busy_timeout = 5000;
 - **心跳保活**：网关每 `20 s` 发送带递增正整数 `nonce` 的 `gw:ping`，SW 必须回复相同 `nonce` 的 `ext:pong`；超过 `60 s` 未收到匹配 `pong` 则主动断开并触发指数退避重连（`1 s` 起步，最大 `60 s`，带随机抖动）。
 - **续聊能力**：`ext:hello` 声明 `resumeConversations`，由 `gw:hello_ack` 确认。未声明能力的旧扩展不会收到准备或聊天任务；聊天请求返回 `503 extension_upgrade_required`，提示重载扩展并刷新受管 Gemini 页。
 - **按请求准备标签页**：`gw:prepare_chat` 请求已匹配的精确会话 URL，未命中时省略 URL。扩展为每个请求从标签页池中选择或新建一个独立窗口标签页（窗口内严格只有一个活动标签页），确认目标文档；找不到目标或短时导航不能确认时，准备空白 `/app` 并以该 URL 回复 `ext:chat_ready`。网关据此选择全量或后缀，并只发一次带同一确认 URL 的 `gw:chat_request`。扩展派发前核对已绑定的标签页和文档，内容脚本在点击前再核对 URL。任务发出后如果确认失效，则终止请求，不换页重发。
-- **执行进度**：扩展可在收到 `gw:chat_request` 后发送 `ext:chat_progress`，报告当前页面阶段、`document.visibilityState` 和 `document.hasFocus()`。阶段取值为 `page_ready`、`editor`、`model`、`effort`、`attachments`、`input`、`send_button`、`click`、`wait_response` 或 `receiving`，可跳过不适用的阶段。网关只接受当前连接中已派发、未结束的对应请求，忽略未知阶段和无效状态。进度仅供诊断，不延长超时、不转发给 API 客户端，也不影响旧扩展。
+- **执行进度**：扩展可在收到 `gw:chat_request` 后发送 `ext:chat_progress`，报告当前页面阶段、`document.visibilityState` 和 `document.hasFocus()`。阶段取值为 `page_ready`、`editor`、`model`、`effort`、`attachments`、`input`、`send_button`、`click`、`confirm_submit`、`wait_response` 或 `receiving`，可跳过不适用的阶段。网关只接受当前连接中已派发、未结束的对应请求，忽略未知阶段和无效状态。进度仅供诊断，不延长超时、不转发给 API 客户端，也不影响旧扩展。
 - **网络诊断**：`ext:network_stats` 在请求派发后上报累计快照，网关按连接和请求 ID 匹配，以最近一次有效快照替换旧值。统计不延长超时，不转发给客户端，也不改变取消和回复处理。
   - 请求与解析计数为 `requests`（本次执行期间观察到的不同 processSession 请求总数，包含提交前的请求）、`fetch_requests`、`xhr_requests`、`chunks`、`bytes`、`tokens`、`too_long`、`bad_base64`、`no_leaf`、`bad_utf8`、`empty_text`、`filtered_control`、`matched`。
   - 采集和输出计数为 `early`、`accepted`、`snapshots`、`dropped_snapshots`、`rejected_texts`、`texts`、`deltas` 和 `output_bytes`。`early` 按请求开始时间早于点击统计。`snapshots` 是通过候选流判定的快照数，包含 `rejected_texts`，其中有效文本计入 `texts`。提交前或非候选流的快照计入 `dropped_snapshots`。另有布尔值 `saw_stop`、可选数字 `selected_id` 和 `first_text_ms`（从点击到首段文本的毫秒数）。
@@ -323,7 +325,7 @@ PRAGMA busy_timeout = 5000;
 | **413** | `invalid_request_error` | `request_too_large`、`attachments_too_large` |
 | **429** | `rate_limit_error` | `bridge_busy`（本地并发/队列已满）；`rate_limit_exceeded`（Gemini 上游限流，或检测到网页输入卡片额度已满而未提交，附 `Retry-After`） |
 | **502** | `server_error` | `invalid_tool_call`、`tool_call_required`、`gemini_rpc_error`、`gemini_network_ambiguous`、`gemini_network_reply_inconsistent` |
-| **503** | `server_error` | `extension_unavailable`、`extension_disconnected`、`gemini_tab_unavailable`、`gemini_ui_unavailable`、`gemini_attachment_upload_failed` |
+| **503** | `server_error` | `extension_unavailable`、`extension_disconnected`、`gemini_tab_unavailable`、`gemini_ui_unavailable`、`gemini_submit_unconfirmed`、`gemini_attachment_upload_failed` |
 | **504** | `server_error` | `bridge_queue_timeout`、`gemini_reply_timeout`、`gemini_reply_unavailable` |
 
 ### 7.3 本地诊断日志

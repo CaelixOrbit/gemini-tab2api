@@ -161,7 +161,7 @@ func captureFailure(code string, status int) bool {
 	switch code {
 	case "gemini_reply_unavailable", "gemini_reply_timeout", "gemini_rpc_error",
 		"gemini_network_reply_inconsistent", "invalid_tool_call", "tool_call_required",
-		"gemini_ui_unavailable", "gemini_tab_unavailable",
+		"gemini_submit_unconfirmed", "gemini_ui_unavailable", "gemini_tab_unavailable",
 		"gemini_attachment_input_failed", "gemini_attachment_ui_unavailable",
 		"gemini_attachment_unconfirmed", "gemini_attachment_upload_failed", "extension_disconnected":
 		return true

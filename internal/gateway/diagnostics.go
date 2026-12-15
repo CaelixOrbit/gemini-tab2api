@@ -111,6 +111,13 @@ func chatFailure(code, reason string) string {
 		return "当前账号无法访问 Gemini"
 	case "gemini_network_reply_inconsistent":
 		return "Gemini 改写了已发送的回复，请丢弃本次结果并使用非流式请求重试"
+	case "gemini_submit_unconfirmed":
+		return "未能确认消息已发送，未自动重发"
+	case "gemini_reply_unavailable":
+		if reason == "empty_stream_interrupted" {
+			return "所有候选响应流均已中断，未收到有效回复正文"
+		}
+		return "未收到 Gemini 的有效回复正文"
 	case "gemini_reply_timeout", "gemini_prepare_timeout":
 		return "等待 Gemini 响应超时"
 	case "extension_unavailable", "extension_disconnected":
@@ -139,7 +146,7 @@ func extensionLogCode(code string) string {
 	switch code {
 	case "bridge_busy", "unsupported_model", "unsupported_reasoning_effort", "rate_limit_exceeded",
 		"gemini_login_required", "gemini_account_restricted", "gemini_access_denied", "gemini_conversation_changed",
-		"gemini_tab_unavailable", "gemini_ui_unavailable", "gemini_rpc_error", "gemini_reply_timeout", "gemini_reply_unavailable", "gemini_network_reply_inconsistent",
+		"gemini_tab_unavailable", "gemini_ui_unavailable", "gemini_submit_unconfirmed", "gemini_rpc_error", "gemini_reply_timeout", "gemini_reply_unavailable", "gemini_network_reply_inconsistent",
 		"gemini_attachment_input_failed", "gemini_attachment_ui_unavailable", "gemini_attachment_unconfirmed", "gemini_attachment_upload_failed":
 		return code
 	default:
@@ -149,6 +156,8 @@ func extensionLogCode(code string) string {
 
 func extensionLogReason(code, message string) string {
 	switch {
+	case code == "gemini_reply_unavailable" && message == "All response streams were interrupted without reply text.":
+		return "empty_stream_interrupted"
 	case code == "gemini_rpc_error" && message == "Gemini returned an unsuccessful response.":
 		return "upstream_http_failure"
 	case code == "gemini_rpc_error" && message == "The Gemini reply transport was interrupted.":

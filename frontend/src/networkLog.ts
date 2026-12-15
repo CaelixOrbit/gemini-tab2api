@@ -22,6 +22,9 @@ function diagnosticNote(n: NetworkStats, entry: LogEntry) {
     if (entry.details.capture_dir) return "请求已取消。已确认发送并缓存了原始响应，但未解码出正文，样本已保存。";
     return "请求已取消，以下统计仅反映取消前的进度。";
   }
+  if (entry.details.reason === "empty_stream_interrupted") {
+    return "消息已确认发送，但所有候选流都在返回正文前中断。页面连续空闲 5 秒且没有新流，已停止等待。";
+  }
   if (n.emitted_rewrite) return "Gemini 改写了已发送的文本，扩展已停止输出，未自动重发。";
   if (n.requests === undefined) return "尚未收到扩展的网络统计，仅显示网关接收量。";
   if (entry.event === "gateway.chat_dispatched") return "正在采集，以下为最近一次上报的统计。";

@@ -50,7 +50,9 @@ function insertPrompt(editor: HTMLElement, prompt: string): void {
 export async function submit(
   requestId: string, prompt: string, model: string, effort: string, signal: AbortSignal, beforeClick: () => void,
   attachments: readonly Attachment[], progress: (stage: ChatStage) => void,
-): Promise<void> {
+): Promise<() => boolean> {
+  const root = document.documentElement;
+  const url = location.href;
   const editorError = uiError('The Gemini editor is unavailable.');
   progress('editor');
   // Require two stable samples so a transient placeholder cannot receive the prompt.
@@ -78,22 +80,40 @@ export async function submit(
   progress('input');
   editor.focus({ preventScroll: true });
   if (!attachments.length) writable(editor);
+  if (document.documentElement !== root || location.href !== url || editorIn() !== editor || hasEditorDraft(editor)) {
+    throw editorError;
+  }
   insertPrompt(editor, prompt);
 
   progress('send_button');
   const sendError = uiError('The Gemini send button is unavailable.');
+  // Quill represents line breaks using separate elements; textContent omits them.
+  const plain = (text: string) => text.replace(/[\r\n]/g, '').replace(/\u00a0/g, ' ');
+  const expected = plain(prompt);
+  function matchingButton() {
+    if (root !== document.documentElement || location.href !== url || readyEditor() !== editor) return;
+    const text = editor instanceof HTMLTextAreaElement ? editor.value : editor.textContent ?? '';
+    if (plain(text) !== expected) return;
+    return sendButton(editor);
+  }
+  let prior: HTMLButtonElement | undefined;
   const button = await waitFor(() => {
     requireQuotaAvailable(editor);
-    if (prompt && !(editor instanceof HTMLTextAreaElement ? editor.value : editor.textContent)) return;
-    return sendButton(editor);
+    const current = matchingButton();
+    const stable = current && current === prior;
+    prior = current;
+    return stable ? current : undefined;
   }, 8_000, signal, sendError);
   // A suspended page can resume long after the gateway cancelled its lease.
   const active = await confirmLease(requestId, signal);
   signal.throwIfAborted();
   if (!active) throw uiError('The Gemini request is no longer active.');
   requireQuotaAvailable(editor);
-  if (sendButton(editor) !== button) throw sendError;
+  if (matchingButton() !== button) throw sendError;
   progress('click');
   beforeClick();
   button.click();
+  // Only the same, previously populated editor can prove that the draft cleared.
+  return () => expected.length > 0 && document.documentElement === root && location.href === url &&
+    readyEditor() === editor && !hasEditorDraft(editor);
 }

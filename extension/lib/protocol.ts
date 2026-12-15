@@ -83,7 +83,7 @@ export function quotaStreamError(requestId: string, quota: QuotaStatus): StreamE
   };
 }
 export type ChatStage = 'page_ready' | 'editor' | 'model' | 'effort' | 'attachments' | 'input'
-  | 'send_button' | 'click' | 'wait_response' | 'receiving';
+  | 'send_button' | 'click' | 'confirm_submit' | 'wait_response' | 'receiving';
 
 export type CaptureFrame = {
   type: 'ext:capture'; requestId: string; streamId: number; transport: Transport;

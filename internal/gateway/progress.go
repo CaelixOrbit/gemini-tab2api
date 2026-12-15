@@ -11,7 +11,7 @@ import (
 var stageNames = map[string]string{
 	"page_ready": "页面就绪", "editor": "查找编辑器", "model": "选择模型",
 	"effort": "设置思考档位", "attachments": "处理附件", "input": "填写输入框",
-	"send_button": "等待发送按钮", "click": "点击发送", "wait_response": "等待响应", "receiving": "接收回复",
+	"send_button": "等待发送按钮", "click": "点击发送", "confirm_submit": "确认发送", "wait_response": "等待响应", "receiving": "接收回复",
 }
 
 // Shared by the WebSocket reader, HTTP handler and desktop log reader.

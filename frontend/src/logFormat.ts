@@ -10,7 +10,7 @@ export const levels = {
 const stages: Record<string, string> = {
   page_ready: "页面就绪", editor: "查找编辑器", model: "选择模型", effort: "设置思考档位",
   attachments: "处理附件", input: "填写输入框", send_button: "等待发送按钮",
-  click: "点击发送", wait_response: "等待响应", receiving: "接收回复",
+  click: "点击发送", confirm_submit: "确认发送", wait_response: "等待响应", receiving: "接收回复",
 };
 
 const labels: Record<string, string> = {
@@ -51,6 +51,8 @@ const translations: Record<string, string> = {
   network_timeout: "网络超时", reply_wait_timeout: "等待回复超时", rate_limit_exceeded: "已达到使用限制",
   quota_reached: "额度已用尽", gemini_quota_reached: "Gemini 额度已用尽", gemini_login_required: "需要登录 Gemini",
   gemini_network_reply_inconsistent: "Gemini 改写了已发送的回复",
+  empty_stream_interrupted: "所有候选流已中断，页面连续空闲 5 秒且没有新流或回复正文",
+  gemini_submit_unconfirmed: "未确认 Gemini 已接收消息，未自动重发",
   gemini_reply_timeout: "Gemini 回复超时", gemini_tab_unavailable: "Gemini 标签页不可用",
   invalid_tool_call: "工具调用格式无效", upstream_http_failure: "上游请求失败", reply_transport_interrupted: "回复传输中断",
 };
