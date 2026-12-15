@@ -144,12 +144,12 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 
 网页版 Gemini 不直接接收 OpenAI `tools` 参数。网关将对话和工具定义写入提示词，从模型的可见正文中解析工具调用；工具完全由客户端执行，网关和扩展不执行工具。
 
-1. **对话输入**：每轮请求（包括只有一条 `user` 消息的请求）都使用 `<messages>`，按原顺序放入 `system`、`developer`、`user`、`assistant`、`tool` 角色的 `<message role="…">`。正文置于 CDATA，文本 part 以换行拼接。`assistant` 的历史调用继续使用不带当轮标识的固定 `<gt2a_tool_calls>...</gt2a_tool_calls>` 块，放在同一条消息的正文之后，不写调用 ID；有调用且 `content` 为 `null` 或省略时，仅写调用块。历史参数按名称排序，JSON 字符串写成 `type="string"`，其他 JSON 值写成 `type="json"`。工具结果使用 `<message role="tool" call_id="…">`，其中 `call_id` 来自客户端的 `tool_call_id`。属性中的 `& < > " '` 使用 XML 实体；CDATA 中的字面 `]]>` 写作 `]]]]><![CDATA[>`。
+1. **对话输入**：每轮请求（包括只有一条 `user` 消息的请求）都使用 `<messages>`，按原顺序放入 `system`、`developer`、`user`、`assistant`、`tool` 角色的 `<message role="…">`。正文置于 CDATA，文本 part 以换行拼接。全量发送历史且本轮启用工具时，`assistant` 的历史调用统一使用本轮确定的 `<gt2a_tool_calls_<id>>...</gt2a_tool_calls_<id>>` 标签序列化，使整段历史与本轮调用指令保持一致；本轮未启用工具时，历史调用回退使用固定 `<gt2a_tool_calls>...</gt2a_tool_calls>` 块。调用块放在同一条消息的正文之后，不写调用 ID；有调用且 `content` 为 `null` 或省略时，仅写调用块。历史参数按名称排序，JSON 字符串写成 `type="string"`，其他 JSON 值写成 `type="json"`。工具结果使用 `<message role="tool" call_id="…">`，其中 `call_id` 来自客户端的 `tool_call_id`。属性中的 `& < > " '` 使用 XML 实体；CDATA 中的字面 `]]>` 写作 `]]]]><![CDATA[>`。
 2. **工具清单与调用约束**：只接受名称合法且不重复的 `function` 工具。启用工具时，在 `</messages>` 后以 `<functions><![CDATA[...]]></functions>` 附上工具数组，完整版每项包含 `name`、`description`、`parameters`（缺省 `{}`），最后追加不包裹在 XML 里的调用规范。`tools: null` 视为未提供工具。未提供 `tool_choice` 或其值为 `null` 时，有工具默认为 `auto`，无工具默认为 `none`。`auto` 允许零个或多个调用，`required` 要求至少一次调用且必须提供工具；`parallel_tool_calls` 默认为 `true`，为 `false` 时一轮最多一个 `<call>`。指定函数时，只下发该函数并要求恰好调用一次。无工具或 `tool_choice: "none"` 时，不发工具清单或调用规则，也不解析回复中的工具块。不合法的工具清单或选择分别返回 HTTP `400 invalid_tools` 或 `400 invalid_tool_choice`。
    - **简版格式**：只省略工具顶层 `description` 和 `parameters` 的标准 JSON Schema 节点上的 `description` 注解。`properties`、`$defs` 等字典中的名称不删，`required`、`enum`、`const`、`default`、`examples` 和未知扩展数据不递归修改，也不展开 `$ref`。每轮的调用规则、允许列表和校验仍使用完整定义。
    - **发送与刷新**：首次、空白页、未确认续聊、缺少刷新状态、模型变化或完整有效工具列表变化时发完整版。指纹基于本轮 `tool_choice` 筛选后的完整定义（含说明），不参与路由匹配。仅在同一对话确认续聊、模型和指纹相同、连续成功的简版不足 16 轮且累计字符加本轮增量正文不超过 `196,000` 个 Unicode 字符时，才发简版。
    - **计数与长文本**：成功简版将本轮增量消息正文（含工具结果）和可见回复计入累计，不计历史、附件占位、XML 或工具清单；单独提交的工具结果算一轮。完整版成功后计数清零，无工具的成功回复清空刷新状态，失败或取消不推进。4.2 的 `128,000` 字符阈值按本轮实际准备发送的内容计算，虚拟文本附件与输入框使用相同版本的工具清单。
-3. **输出格式**：启用工具时，网关取本轮请求 UUID 的首段（8 位小写十六进制），生成标签名 `gt2a_tool_calls_<id>`。实际开闭标签和完整示例随提示词给出，不得自行生成标识或沿用历史、别轮标签。只在可见正文中输出一个调用块，开闭标签各从行首独占一行，允许块前输出普通正文。不在思考内容中输出调用块，也不添加调用 ID 或 Markdown 围栏。不调用工具时直接正常回复。`type="string"` 的 CDATA 保留真实换行、引号和反斜杠，不做 JSON 转义；`type="json"` 的 CDATA 必须是合法 JSON 值。函数和参数应来自 `<functions>`。提示词只允许模型输出 `type="string"` 或 `type="json"`；网关解析时对 `type` 去除两端空白并转小写，`string`、`text`、空值和省略的 `type` 按纯文本处理，其余类型统一按 JSON 解析，解析失败直接返回 HTTP `502 invalid_tool_call`，不降级为字符串。
+3. **输出格式**：工具调用标签 ID（`tool_tag_id`）持久化绑定在每条 Gemini 网页对话（`conversation_url`）上。启用工具时，若确认续聊命中且该会话已绑定非空 `tool_tag_id`，则直接复用该 ID；若为新建空白 `/app`、并发分叉/回退或该会话尚未绑定 `tool_tag_id`，则取本轮请求 UUID 的首段（8 位小写十六进制）作为 `tool_tag_id` 并在本轮成功后持久化锁定，生成标签名 `gt2a_tool_calls_<id>`。实际开闭标签和完整示例随提示词给出，不得自行生成标识或沿用其他会话、轮次的标签。只在可见正文中输出一个调用块，开闭标签各从行首独占一行，允许块前输出普通正文。不在思考内容中输出调用块，也不添加调用 ID 或 Markdown 围栏。不调用工具时直接正常回复。`type="string"` 的 CDATA 保留真实换行、引号和反斜杠，不做 JSON 转义；`type="json"` 的 CDATA 必须是合法 JSON 值。函数和参数应来自 `<functions>`。提示词只允许模型输出 `type="string"` 或 `type="json"`；网关解析时对 `type` 去除两端空白并转小写，`string`、`text`、空值和省略的 `type` 按纯文本处理，其余类型统一按 JSON 解析，解析失败直接返回 HTTP `502 invalid_tool_call`，不降级为字符串。
    ```text
    <gt2a_tool_calls_a1b2c3d4>
    <call name="summarize">
@@ -200,7 +200,7 @@ PRAGMA busy_timeout = 5000;
 | 表名 | 核心字段与索引说明 |
 | :--- | :--- |
 | `meta` | 用 `instance_id` 保存当前环境的实例 UUID。 |
-| `conversations` | `conversation_id` (PK), `conversation_url`, `model`, `effort`, `state` (`ready`/`retired`), `created_at`, `updated_at`。建 `UNIQUE(conversation_url)`。 |
+| `conversations` | `conversation_id` (PK), `conversation_url`, `model`, `effort`, `tool_tag_id`, `state` (`ready`/`retired`), `created_at`, `updated_at`。建 `UNIQUE(conversation_url)`。 |
 | `route_pointers` | `(namespace_id, prefix_hash)` 联合主键，`conversation_id` (唯一 FK)，`updated_at`。`tool_refresh_json` 随检查点记录完整工具定义指纹、连续简版轮数及累计字符数，不参与路由。续聊所需 ID 来自已经匹配的前缀。过期清理属于后续设计。 |
 | `request_log`（后续设计） | `request_id` (PK), `model`, `effort`, `stream`, `http_status`, `error_code`, `duration_ms`, `created_at`。仅存脱敏统计摘要供 GUI 面板查看。 |
 

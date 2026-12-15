@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     conversation_url TEXT NOT NULL UNIQUE,
     model TEXT NOT NULL,
     effort TEXT NOT NULL,
+    tool_tag_id TEXT NOT NULL DEFAULT '',
     state TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -46,6 +47,9 @@ func OpenDB(path string) (*DB, error) {
 	tx, err := conn.Begin()
 	if err == nil {
 		if _, err = tx.Exec(schema); err == nil {
+			err = ensureToolTagColumn(tx)
+		}
+		if err == nil {
 			err = tx.Commit()
 		} else {
 			tx.Rollback()
@@ -56,6 +60,43 @@ func OpenDB(path string) (*DB, error) {
 		return nil, fmt.Errorf("initialize state database: %w", err)
 	}
 	return &DB{conn: conn}, nil
+}
+
+func ensureToolTagColumn(tx *sql.Tx) error {
+	rows, err := tx.Query("PRAGMA table_info(conversations)")
+	if err != nil {
+		return err
+	}
+	hasColumn := false
+	for rows.Next() {
+		var (
+			cid     int
+			name    string
+			colType string
+			notNull int
+			dflt    sql.NullString
+			pk      int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "tool_tag_id" {
+			hasColumn = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if hasColumn {
+		return nil
+	}
+	_, err = tx.Exec("ALTER TABLE conversations ADD COLUMN tool_tag_id TEXT NOT NULL DEFAULT ''")
+	return err
 }
 
 func (d *DB) EnsureInstanceID() (string, error) {

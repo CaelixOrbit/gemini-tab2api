@@ -74,9 +74,9 @@ func (s *Server) runChat(ctx context.Context, w http.ResponseWriter, req *chatRe
 		return
 	}
 
-	resume, previous := route.confirm(confirmedURL, model, diagnostic)
+	resume, previous, existingTagID := route.confirm(confirmedURL, model, diagnostic)
 	diagnostic.phase = "pack"
-	prepared, fault := history.prompt(resume, run.id, previous)
+	prepared, fault := history.prompt(resume, run.id, previous, existingTagID)
 	if fault != nil {
 		diagnostic.reject(w, fault)
 		return
@@ -152,7 +152,7 @@ func (s *Server) runChat(ctx context.Context, w http.ResponseWriter, req *chatRe
 	if resume {
 		reply.resumeURL = confirmedURL
 	}
-	route.bindCheckpoint(reply, history, model, effort, prepared.toolRefresh, diagnostic)
+	route.bindCheckpoint(reply, history, model, effort, prepared.toolTagID, prepared.toolRefresh, diagnostic)
 	if prepared.tools != nil {
 		reply.parser = &toolCallParser{protocol: prepared.tools, tags: prepared.toolTags}
 	}

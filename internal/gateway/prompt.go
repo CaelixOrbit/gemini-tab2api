@@ -17,22 +17,31 @@ import (
 type preparedPrompt struct {
 	text         string
 	tools        *toolProtocol
+	toolTagID    string
 	toolTags     toolBlockTags
 	attachments  []attachment
 	logicalChars int
 	toolRefresh  storage.ToolRefresh
 }
 
+type historyMessage struct {
+	role      string
+	callID    string
+	text      string
+	toolOnly  bool
+	toolCalls []toolCall
+}
+
 type chatHistory struct {
-	messagesXML  string
-	messageCount int
-	suffixOffset int
-	newChars     int
-	prefixHash   string
-	digest       hash.Hash
-	previousIDs  []string
-	tools        *toolProtocol
-	attachments  []attachment
+	messages      []historyMessage
+	messageCount  int
+	lastAssistant int
+	newChars      int
+	prefixHash    string
+	digest        hash.Hash
+	previousIDs   []string
+	tools         *toolProtocol
+	attachments   []attachment
 }
 
 func (req *chatRequest) history() (chatHistory, *apiError) {
@@ -46,11 +55,14 @@ func (req *chatRequest) history() (chatHistory, *apiError) {
 			lastAssistant = i
 		}
 	}
-	history := chatHistory{messageCount: len(messages), digest: sha256.New()}
+	history := chatHistory{
+		messages:      make([]historyMessage, len(messages)),
+		messageCount:  len(messages),
+		lastAssistant: lastAssistant,
+		digest:        sha256.New(),
+	}
 	encoder := json.NewEncoder(history.digest)
 	hasToolResults := false
-	var prompt strings.Builder
-	prompt.WriteString("<messages>")
 	for i, msg := range messages {
 		switch msg.Role {
 		case "system", "developer", "user", "assistant", "tool":
@@ -60,22 +72,14 @@ func (req *chatRequest) history() (chatHistory, *apiError) {
 		if len(msg.ToolCalls) > 0 && msg.Role != "assistant" {
 			return chatHistory{}, invalidMessages
 		}
-		if i > 0 {
-			prompt.WriteByte('\n')
-		}
-		if lastAssistant >= 0 && i == lastAssistant+1 {
-			history.suffixOffset = prompt.Len()
-		}
-		prompt.WriteString(`<message role="` + xmlAttribute(msg.Role) + `"`)
 		if msg.Role == "tool" {
 			if msg.ToolCallID == "" {
 				return chatHistory{}, invalidMessages
 			}
 			hasToolResults = hasToolResults || i > lastAssistant
-			prompt.WriteString(` call_id="` + xmlAttribute(msg.ToolCallID) + `"`)
 		}
-		prompt.WriteByte('>')
 		toolOnly := len(msg.ToolCalls) > 0 && (len(msg.Content) == 0 || string(msg.Content) == "null")
+		var text string
 		if !toolOnly {
 			var latest *[]attachment
 			if i > lastAssistant && msg.Role == "user" {
@@ -85,19 +89,25 @@ func (req *chatRequest) history() (chatHistory, *apiError) {
 			if lastAssistant >= 0 && i > lastAssistant {
 				chars = &history.newChars
 			}
-			text, fault := msg.text(latest, chars)
+			var fault *apiError
+			text, fault = msg.text(latest, chars)
 			if fault != nil {
 				return chatHistory{}, fault
 			}
-			prompt.WriteString(xmlCdata(text))
 			if msg.Content[0] == '"' {
 				msg.Content, _ = json.Marshal(text)
 			}
 		}
-		if len(msg.ToolCalls) > 0 && !writeToolHistory(&prompt, msg.ToolCalls) {
+		if len(msg.ToolCalls) > 0 && !validToolHistory(msg.ToolCalls) {
 			return chatHistory{}, invalidMessages
 		}
-		prompt.WriteString("</message>")
+		history.messages[i] = historyMessage{
+			role:      msg.Role,
+			callID:    msg.ToolCallID,
+			text:      text,
+			toolOnly:  toolOnly,
+			toolCalls: msg.ToolCalls,
+		}
 		if err := encoder.Encode(msg); err != nil {
 			return chatHistory{}, invalidMessages
 		}
@@ -105,8 +115,6 @@ func (req *chatRequest) history() (chatHistory, *apiError) {
 			history.prefixHash = hex.EncodeToString(history.digest.Sum(nil))
 		}
 	}
-	prompt.WriteString("</messages>")
-	history.messagesXML = prompt.String()
 	if history.prefixHash != "" && hasToolResults {
 		for _, call := range messages[lastAssistant].ToolCalls {
 			history.previousIDs = append(history.previousIDs, call.ID)
@@ -129,16 +137,33 @@ func (h chatHistory) replyHash(reply chatOutput) (string, error) {
 	return hex.EncodeToString(h.digest.Sum(nil)), nil
 }
 
-func (h chatHistory) prompt(resume bool, requestID string, previous storage.ToolRefresh) (preparedPrompt, *apiError) {
-	contextText := h.messagesXML
-	if resume {
-		contextText = "<messages>" + h.messagesXML[h.suffixOffset:]
-		if len(h.previousIDs) > 0 {
-			ids, _ := json.Marshal(h.previousIDs)
-			contextText += "\n\nThe preceding reply's tool-call IDs in order are " + string(ids) + ". Match the new tool results by call_id."
+func (h chatHistory) renderMessages(start int, tags toolBlockTags) (string, bool) {
+	var prompt strings.Builder
+	prompt.WriteString("<messages>")
+	for i := start; i < len(h.messages); i++ {
+		msg := h.messages[i]
+		if i > start {
+			prompt.WriteByte('\n')
 		}
+		prompt.WriteString(`<message role="` + xmlAttribute(msg.role) + `"`)
+		if msg.role == "tool" {
+			prompt.WriteString(` call_id="` + xmlAttribute(msg.callID) + `"`)
+		}
+		prompt.WriteByte('>')
+		if !msg.toolOnly {
+			prompt.WriteString(xmlCdata(msg.text))
+		}
+		if len(msg.toolCalls) > 0 && !writeToolHistory(&prompt, msg.toolCalls, tags) {
+			return "", false
+		}
+		prompt.WriteString("</message>")
 	}
-	var functions, rules string
+	prompt.WriteString("</messages>")
+	return prompt.String(), true
+}
+
+func (h chatHistory) prompt(resume bool, requestID string, previous storage.ToolRefresh, existingTagID string) (preparedPrompt, *apiError) {
+	var functions, rules, toolTagID string
 	var tags toolBlockTags
 	var refresh storage.ToolRefresh
 	if h.tools != nil {
@@ -148,13 +173,28 @@ func (h chatHistory) prompt(resume bool, requestID string, previous storage.Tool
 		}
 		refresh = next
 		functions = "\n\n<functions>" + xmlCdata(string(definitions)) + "</functions>"
-		tags = turnToolBlockTags(requestID)
+		if !resume {
+			existingTagID = ""
+		}
+		toolTagID, tags = turnToolBlockTags(requestID, existingTagID)
 		rules = "\n\n" + h.tools.instructions(tags)
+	}
+	start := 0
+	if resume {
+		start = h.lastAssistant + 1
+	}
+	contextText, ok := h.renderMessages(start, tags)
+	if !ok {
+		return preparedPrompt{}, invalidMessages
+	}
+	if resume && len(h.previousIDs) > 0 {
+		ids, _ := json.Marshal(h.previousIDs)
+		contextText += "\n\nThe preceding reply's tool-call IDs in order are " + string(ids) + ". Match the new tool results by call_id."
 	}
 	contextText += functions
 	ruleChars := utf8.RuneCountInString(rules)
 	prepared := preparedPrompt{
-		tools: h.tools, toolTags: tags, attachments: h.attachments, toolRefresh: refresh,
+		tools: h.tools, toolTagID: toolTagID, toolTags: tags, attachments: h.attachments, toolRefresh: refresh,
 		logicalChars: utf8.RuneCountInString(contextText) + ruleChars,
 	}
 	if prepared.logicalChars <= maxInlinePromptChars {

@@ -24,10 +24,12 @@ type toolBlockTags struct {
 	open, close string
 }
 
-func turnToolBlockTags(requestID string) toolBlockTags {
-	shortID, _, _ := strings.Cut(requestID, "-")
-	name := toolBlockName + "_" + shortID
-	return toolBlockTags{open: "<" + name + ">", close: "</" + name + ">"}
+func turnToolBlockTags(requestID, toolTagID string) (string, toolBlockTags) {
+	if toolTagID == "" {
+		toolTagID, _, _ = strings.Cut(requestID, "-")
+	}
+	name := toolBlockName + "_" + toolTagID
+	return toolTagID, toolBlockTags{open: "<" + name + ">", close: "</" + name + ">"}
 }
 
 var (
@@ -147,7 +149,7 @@ func (p *toolProtocol) instructions(tags toolBlockTags) string {
 	}
 	return rules + `
 Emit tool calls only in the visible reply, never in thinking or reasoning content. Use only function and parameter names declared in <functions>. Do not execute the tools or invent results.
-When calling tools, output one block with one <call> per invocation. Use the exact tags ` + tags.open + ` and ` + tags.close + `, each on its own line starting at the beginning of the line. Do not use the fixed history tags, invent a different tag, or add call IDs or Markdown fences. If no call is needed and calls are optional, reply normally without a block.
+When calling tools, output one block with one <call> per invocation. Use the exact tags ` + tags.open + ` and ` + tags.close + `, each on its own line starting at the beginning of the line. Do not invent a different tag, add call IDs, or wrap the block in Markdown fences. If no call is needed and calls are optional, reply normally without a block.
 Use one <arg> per argument. Set type to exactly "string" or "json"; no other type values are allowed. For type="string", put the raw string in CDATA: preserve real newlines, quotes and backslashes without JSON escaping. For type="json", put a valid JSON value in CDATA. Replace literal ]]> with ]]]]><![CDATA[> and use XML entities for special characters in parameter names.
 
 Example:
@@ -168,8 +170,25 @@ func xmlCdata(value string) string {
 	return cdataOpen + strings.ReplaceAll(value, cdataClose, cdataSplit) + cdataClose
 }
 
-func writeToolHistory(prompt *strings.Builder, calls []toolCall) bool {
-	prompt.WriteString(historyToolBlockOpen)
+func validToolHistory(calls []toolCall) bool {
+	for _, call := range calls {
+		fn := call.Function
+		if call.Type != "function" || fn.Name == "" || fn.Arguments == nil {
+			return false
+		}
+		if _, ok := historyArguments(*fn.Arguments); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func writeToolHistory(prompt *strings.Builder, calls []toolCall, tags toolBlockTags) bool {
+	openTag, closeTag := tags.open, tags.close
+	if openTag == "" {
+		openTag, closeTag = historyToolBlockOpen, historyToolBlockClose
+	}
+	prompt.WriteString(openTag)
 	for _, call := range calls {
 		fn := call.Function
 		if call.Type != "function" || fn.Name == "" || fn.Arguments == nil {
@@ -190,7 +209,7 @@ func writeToolHistory(prompt *strings.Builder, calls []toolCall) bool {
 		}
 		prompt.WriteString("</call>")
 	}
-	prompt.WriteString(historyToolBlockClose)
+	prompt.WriteString(closeTag)
 	return true
 }
 

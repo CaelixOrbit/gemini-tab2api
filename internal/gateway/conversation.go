@@ -48,22 +48,22 @@ func (s *Server) lookupConversation(ctx context.Context, cacheKey, prefixHash st
 	return route, nil
 }
 
-func (route conversationRoute) confirm(confirmedURL, model string, diagnostic *chatDiagnostic) (bool, storage.ToolRefresh) {
+func (route conversationRoute) confirm(confirmedURL, model string, diagnostic *chatDiagnostic) (bool, storage.ToolRefresh, string) {
 	if route.targetURL == "" {
-		return false, storage.ToolRefresh{}
+		return false, storage.ToolRefresh{}, ""
 	}
 	if confirmedURL != route.targetURL {
 		diagnostic.route = "fallback_full"
-		return false, storage.ToolRefresh{}
+		return false, storage.ToolRefresh{}, ""
 	}
 	diagnostic.route = "resume"
 	if route.checkpoint.Model == model {
-		return true, route.checkpoint.ToolRefresh
+		return true, route.checkpoint.ToolRefresh, route.checkpoint.ToolTagID
 	}
-	return true, storage.ToolRefresh{}
+	return true, storage.ToolRefresh{}, route.checkpoint.ToolTagID
 }
 
-func (route conversationRoute) bindCheckpoint(reply *chatReply, history chatHistory, model, effort string, toolRefresh storage.ToolRefresh, diagnostic *chatDiagnostic) {
+func (route conversationRoute) bindCheckpoint(reply *chatReply, history chatHistory, model, effort, toolTagID string, toolRefresh storage.ToolRefresh, diagnostic *chatDiagnostic) {
 	if route.db == nil {
 		return
 	}
@@ -77,7 +77,7 @@ func (route conversationRoute) bindCheckpoint(reply *chatReply, history chatHist
 			diagnostic.phase = "checkpoint_save"
 			return checkpointError.withDiagnostic("history_hash_failed")
 		}
-		if route.db.SaveCheckpoint(ctx, route.namespace, fullHash, url, model, effort, refresh) != nil {
+		if route.db.SaveCheckpoint(ctx, route.namespace, fullHash, url, model, effort, toolTagID, refresh) != nil {
 			diagnostic.phase = "checkpoint_save"
 			return checkpointError
 		}
