@@ -164,9 +164,20 @@ jobs:
       - name: Generate checksums
         working-directory: dist
         run: sha256sum gemini-tab2api-* > checksums.txt
+      - name: Detect prerelease tag
+        id: release_type
+        shell: bash
+        run: |
+          version=${GITHUB_REF_NAME%%+*}
+          prerelease=false
+          if [[ "$version" == *-* ]]; then
+            prerelease=true
+          fi
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
+          prerelease: ${{ steps.release_type.outputs.prerelease }}
           files: dist/*
           fail_on_unmatched_files: true
           generate_release_notes: true
