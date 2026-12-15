@@ -132,6 +132,7 @@ func (req *chatRequest) toolProtocol() (*toolProtocol, *apiError) {
 }
 
 func (p *toolProtocol) instructions(tags toolBlockTags) string {
+	const openFence, closeFence = "```xml", "```"
 	rules := "Make zero or more function calls in this turn."
 	switch {
 	case p.required && !p.parallel:
@@ -149,17 +150,19 @@ func (p *toolProtocol) instructions(tags toolBlockTags) string {
 	}
 	return rules + `
 Emit tool calls only in the visible reply, never in thinking or reasoning content. Use only function and parameter names declared in <functions>. Do not execute the tools or invent results.
-When calling tools, output one block with one <call> per invocation. Use the exact tags ` + tags.open + ` and ` + tags.close + `, each on its own line starting at the beginning of the line. Do not invent a different tag, add call IDs, or wrap the block in Markdown fences. If no call is needed and calls are optional, reply normally without a block.
+When calling tools, output one block with one <call> per invocation. Use the exact tags ` + tags.open + ` and ` + tags.close + `, each on its own line starting at the beginning of the line. Do not invent a different tag or add call IDs. Wrap the entire tool call block, including both outer tags, in one Markdown code fence. Put ` + openFence + ` on its own line immediately before the opening tag and ` + closeFence + ` on its own line immediately after the closing tag. Keep ordinary prose outside the fence. If no call is needed and calls are optional, reply normally without a block.
 Use one <arg> per argument. Set type to exactly "string" or "json"; no other type values are allowed. For type="string", put the raw string in CDATA: preserve real newlines, quotes and backslashes without JSON escaping. For type="json", put a valid JSON value in CDATA. Replace literal ]]> with ]]]]><![CDATA[> and use XML entities for special characters in parameter names.
+Keep URLs in URL arguments and command lines as plain URLs. Do not convert them to Markdown links. Preserve intentional Markdown in content such as document text.
 
 Example:
+` + openFence + `
 ` + tags.open + `
 <call name="FUNCTION_NAME">
 <arg name="STRING_PARAMETER" type="string"><![CDATA[first line
 second line]]></arg>
 <arg name="JSON_PARAMETER" type="json"><![CDATA[{"enabled":true,"items":[1,2]}]]></arg>
 </call>
-` + tags.close
+` + tags.close + "\n" + closeFence
 }
 
 func xmlAttribute(value string) string {
