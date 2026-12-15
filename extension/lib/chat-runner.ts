@@ -1,3 +1,4 @@
+import { RequestTiming } from './timing';
 import { FailureCapture } from './failure-capture';
 import { delay } from './tab-clock';
 import type { Browser } from 'wxt/browser';
@@ -161,7 +162,8 @@ export function createChatRunner(
         const submittedAt = performance.now();
         markSubmitted(run, submittedAt);
         if (attachments.length) deadline = submittedAt + REPLY_TIMEOUT;
-      }, attachments, (stage) => progress(run, stage));
+        return submittedAt;
+      }, attachments, (stage) => progress(run, stage), run.timing);
       const resumeUrl = request.conversationUrl === GEMINI_APP ? undefined : request.conversationUrl;
       await waitForReply(run, deadline, () => reportNetwork(run), draftCleared, stage => progress(run, stage), resumeUrl);
       signal.throwIfAborted();
@@ -224,6 +226,9 @@ export function createChatRunner(
       return;
     }
     active = createRun(message, connection);
+    active.timing = new RequestTiming(timing => send({ type: 'tab:event', event: {
+      type: 'ext:timing', requestId: message.requestId, timing,
+    } }, connection));
     if (message.captureFailures === true) {
       try {
         const recording = new FailureCapture(message.requestId, event => send({ type: 'tab:event', event }, connection));

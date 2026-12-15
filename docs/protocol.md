@@ -247,10 +247,13 @@ PRAGMA busy_timeout = 5000;
 - **执行进度**：扩展可在收到 `gw:chat_request` 后发送 `ext:chat_progress`，报告当前页面阶段、`document.visibilityState` 和 `document.hasFocus()`。阶段取值为 `page_ready`、`editor`、`model`、`effort`、`attachments`、`input`、`send_button`、`click`、`confirm_submit`、`wait_response` 或 `receiving`，可跳过不适用的阶段。网关只接受当前连接中已派发、未结束的对应请求，忽略未知阶段和无效状态。进度仅供诊断，不延长超时、不转发给 API 客户端，也不影响旧扩展。
 - **网络诊断**：`ext:network_stats` 在请求派发后上报累计快照，网关按连接和请求 ID 匹配，以最近一次有效快照替换旧值。统计不延长超时，不转发给客户端，也不改变取消和回复处理。
   - 请求与解析计数为 `requests`（本次执行期间观察到的不同 processSession 请求总数，包含提交前的请求）、`fetch_requests`、`xhr_requests`、`chunks`、`bytes`、`tokens`、`too_long`、`bad_base64`、`no_leaf`、`bad_utf8`、`empty_text`、`filtered_control`、`matched`。
-  - 采集和输出计数为 `early`、`accepted`、`snapshots`、`dropped_snapshots`、`rejected_texts`、`texts`、`deltas` 和 `output_bytes`。`early` 按请求开始时间早于点击统计。`snapshots` 是通过候选流判定的快照数，包含 `rejected_texts`，其中有效文本计入 `texts`。提交前或非候选流的快照计入 `dropped_snapshots`。另有布尔值 `saw_stop`、可选数字 `selected_id` 和 `first_text_ms`（从点击到首段文本的毫秒数）。
+  - 采集和输出计数为 `early`、`accepted`、`snapshots`、`dropped_snapshots`、`rejected_texts`、`texts`、`deltas` 和 `output_bytes`。已有点击时间时，`early` 统计请求开始时间早于点击超过 30 毫秒的次数，恰好提前 30 毫秒仍在容差内。尚无点击时间时，已观察到的请求均计入 `early`。`snapshots` 是通过候选流判定的快照数，包含 `rejected_texts`，其中有效文本计入 `texts`。提交前或非候选流的快照计入 `dropped_snapshots`。另有布尔值 `saw_stop`、可选数字 `selected_id` 和 `first_text_ms`（从点击到首段文本的毫秒数）。
   - `rewrites` 记录累计改写次数。`last_rewrite_start` 和 `last_rewrite_length` 为可选非负整数，分别表示最近一次改写在上一份快照中的起点与被替换长度，按 UTF-16 代码单元计算。`emitted_rewrite` 表示是否改写了已发出的前缀。不记录正文片段。
-  - `offsets_ms` 记录前五个请求开始时间相对于点击的有符号毫秒偏移。数组 `ends` 最多记录五项，每项包括数字 `id`、`bytes`、`matched`、可选状态码 `status`、传输方式 `transport`（`fetch` 或 `xhr`）、结束原因 `reason`（`load`、`abort`、`error`、`timeout`）和可选跳过原因 `skip`（`urlMismatch` 或 `nonTextResponseType`）。不保留自定义字段、请求地址、正文或异常文本。
-- **终态唯一性**：`ext:chat_ready`、`ext:chat_progress`、`ext:network_stats` 和 `ext:capture` 均为非终态。准备失败可以直接返回 `ext:stream_error` 或 `ext:request_cancelled`；流式增量最终以 `ext:stream_done`、`ext:stream_error` 或 `ext:request_cancelled` 之一收尾。续聊成功必须报告与准备时相同的精确 URL。
+  - `offsets_ms` 记录前五个请求开始时间相对于扩展点击标记的跨环境偏移，四舍五入到毫秒。容差判断使用原始值。数组 `ends` 最多记录五项，每项包括数字 `id`、`bytes`、`matched`、可选状态码 `status`、传输方式 `transport`（`fetch` 或 `xhr`）、结束原因 `reason`（`load`、`abort`、`error`、`timeout`）和可选跳过原因 `skip`（`urlMismatch` 或 `nonTextResponseType`）。不保留自定义字段、请求地址、正文或异常文本。
+- **发送时序**：`ext:timing` 仅用于诊断。每次请求按网页主环境（MAIN）的事件序号 `seq` 升序排列，最多记录 128 个事件。事件顺序按采样时刻判断，不能用消息到达网关的顺序代替。
+  - `timing` 包含 `seq`、`kind`、`main`，可选 `streamId`、`transport`（`xhr` 或 `fetch`）、`isolated`、`received`。事件类型为 `input_start`、`input_end`、`button_ready`、`before_click`、`click`、`after_click`、`xhr_open`、`xhr_send`、`fetch`、`first_chunk`、`first_text`、`end`。
+  - `main` 为网页采样，`isolated` 为扩展隔离环境（ISOLATED）发起同步标记时的采样，`received` 为扩展异步收到请求通知时的采样。每份采样的 `origin`、`now`、`wall` 分别取自 `performance.timeOrigin`、`performance.now()` 和 `Date.now()`。跨环境比较使用 `origin + now`，单位为毫秒。
+- **终态唯一性**：`ext:chat_ready`、`ext:chat_progress`、`ext:network_stats`、`ext:timing` 和 `ext:capture` 均为非终态。准备失败可以直接返回 `ext:stream_error` 或 `ext:request_cancelled`；流式增量最终以 `ext:stream_done`、`ext:stream_error` 或 `ext:request_cancelled` 之一收尾。续聊成功必须报告与准备时相同的精确 URL。
 - **网页额度**：扩展只观察可见的输入卡片额度条，以 `quota: { reached: boolean, resetAt?: number }` 上报，不传页面文案。`resetAt` 是可确认的本地重置时刻（Unix 毫秒）。正常回复仍按原终态成功完成并保存检查点；观察到额满时可在终态同帧携带 `quota`，网关先记录后结束本轮，不取消在途回复。切离页面、普通加载、断连或重置时刻已过均不解封；仅在受管浏览器中的可用输入区确认额度条消失并上报 `access: "ready"` 和 `quota.reached: false` 时恢复。`gw:prepare_chat` 到达时，后台在导航或刷新前向当前内容脚本实时查询一次额度；目标页已是当前页时不刷新，导航后在确认页面就绪后再等约 2 秒复查一次（上一轮结束 5 秒内的请求同样复查）；查到额满就直接返回 `429 rate_limit_exceeded`，不进入派发。
 
 | 方向 / 消息 `type` | 载荷字段定义（`?` 表示可选省略） |
@@ -265,6 +268,7 @@ PRAGMA busy_timeout = 5000;
 | **G→E `gw:chat_request`** | `requestId: string`, `model: string`, `reasoningEffort: string`, `stream: boolean`（为 false 时也必须传递）, `captureFailures?: boolean`, `prompt: string`, `attachments?: { filename, mime_type, base64 }[]`, `conversationUrl: string`（同准备确认） |
 | **E→G `ext:chat_progress`** | `requestId: string`、`stage: string`（见执行进度）、`visibility: "visible" \| "hidden"`、`focused: boolean` |
 | **E→G `ext:capture`** | `requestId: string`、`streamId: number`、`transport: "xhr" \| "fetch"`、`kind: "raw" \| "text" \| "truncated"`、`data: string`（见 7.4） |
+| **E→G `ext:timing`** | `requestId: string`、`timing: object`（见发送时序） |
 | **E→G `ext:network_stats`** | `requestId: string`、`network: object`（见网络诊断） |
 | **G→E `gw:abort_request`** | `requestId: string`（取消准备或执行） |
 | **E→G `ext:stream_delta`** | `requestId: string`, `channel: "text"`, `delta: string` |
@@ -336,6 +340,10 @@ PRAGMA busy_timeout = 5000;
 - 用网关生成的 `request_id` 关联排队、扩展任务和 `gateway.chat_end`；客户端自动重试会有新的 ID。终态记录路由结果、阶段、耗时和 `outcome`。错误写出前记录 `error_code`；`status` 表示逻辑 API 状态，`sse_started=true` 时 HTTP 状态可能已是 200，不能据此判定成功。`checkpoint` 区分 `not_attempted`（未进入保存或无回调）、`saved`、`skipped_no_url`（缺少精确 URL）和 `failed`。
 - `RecentLogs()` 在 `gateway.chat_dispatched` 的详情中显示进行中的页面进度，不为每个阶段写入新行。`gateway.chat_end` 保留最后上报的 `last_stage`、`visibility` 和 `focused`。`first_progress_ms` 是从开始派发到收到第一帧进度的时间。`stage_<阶段>_ms` 从网关收到对应进度帧开始计时，到下个阶段或请求结束为止，同一阶段多次出现则累计。耗时包含消息传输及调度影响，最后上报的阶段不一定是失败原因。若未收到有效进度帧，这些字段省略。
 - 已派发请求的 `details.network` 随运行进度更新，请求结束或取消时随 `gateway.chat_end` 保留最后快照，不单独写日志行。网关独立统计收到的非空文本增量数 `gateway_deltas` 和 UTF-8 字节数 `gateway_bytes`，可与扩展的 `deltas` 和 `output_bytes` 对照。未收到有效网络快照时只显示两项网关计数。
+- `details.timing` 是发送时序摘要。优先展示选中的流，其次为首个有正文的流，最后为首个发起的流。缺失字段省略，`truncated` 表示时序记录被截断。
+  - `stream_id` 是观测流 ID。`before_click_seq`、`click_seq`、`after_click_seq`、`request_seq` 分别为 MAIN 中点击前标记、点击事件、点击后标记及请求的序号。`main_offset_ms` 为 MAIN 内请求与点击前标记的 `now` 之差。`first_chunk_ms` 和 `first_text_ms` 分别从该流请求开始算到首个响应块和首次解码正文。
+  - `clock_gap_ms` 是点击前标记的 MAIN 时间减去 ISOLATED 发起时间，包含同步调用开销。`delivery_ms` 是 ISOLATED 收到请求通知的时间减去 MAIN 请求时间，包含跨环境时差及消息传递耗时。
+  - 若 `offsets_ms` 出现负值，先核对是否为同一条流，再比较 MAIN 序号和 `main_offset_ms`。若 `request_seq` 小于 `before_click_seq`，说明网页在点击前标记之前就已观察到请求。跨环境偏移为负不能单独证明时钟异常。
 - 网页已有回复而客户端未收到时，先确认是否存在扩展快照，再按以下顺序查看同一请求的详情。
   1. 若 `requests` 为零，检查页面网络监听是否生效。若有请求但 `accepted` 为零，对照 `early` 与 `offsets_ms` 检查点击时序。
   2. 查看 `ends` 的状态码、结束和跳过原因。有字节但 `matched` 为零时，结合 `tokens` 及各项解码失败计数，排查流格式或正文路径变化。
@@ -349,7 +357,7 @@ PRAGMA busy_timeout = 5000;
 
 - **保存条件**：已派发请求出现发送异常、回复抓取或传输失败、超时、工具调用解析失败或改写已输出正文时，保存可用数据。成功完成、限流、登录失效和账号受限均不保存。
 - **客户端主动取消**：两个环境均遵循同一规则。仅当已开启留存、已确认提交、留存缓存中有 `raw` 原始响应数据、且所有流始终未解码出任何正文（`matched = 0`）时，才保存取消前的样本。即便解码出的快照全部因关联失败而被丢弃，主动取消时也不保存。若请求自行超时，则按异常规则处理。日志仍将本轮标记为 `cancelled`，已保存的样本可通过 `capture_dir` 定位。
-- **文件内容**：每个异常样本在当前环境的 `GeminiTab2API/<模式>/captures/` 下使用独立子目录。`metadata.json` 保存诊断信息，`stream-N.raw` 对应响应体文本的连续增量，`stream-N.txt` 对应该流最后一次有效解码的完整正文快照。扩展在终态前发送最终文本，若连接提前中断，可能只有部分响应或元数据。
+- **文件内容**：每个异常样本在当前环境的 `GeminiTab2API/<模式>/captures/` 下使用独立子目录。`metadata.json` 保存诊断信息，其顶层 `timing_events` 按 MAIN 序号记录已采集的时序事件。`stream-N.raw` 对应响应体文本的连续增量，`stream-N.txt` 对应该流最后一次有效解码的完整正文快照。扩展在终态前发送最终文本，若连接提前中断，可能只有部分响应或元数据。
 - **传输与内存**：`raw` 和 `text` 各自按序分片，每片最多 65,536 个 UTF-16 代码单元，不拆分代理对。`truncated` 标记截断。每个请求最多接收 16 条流，原始响应合计最多 32 MiB，解码文本合计最多 8 MiB。网关的留存缓冲总上限为 128 MiB。
 - **排查**：展开运行日志中的 `gateway.chat_end`，查看 `capture_dir`、`capture_truncated` 或 `capture_error`。在设置页点击「打开留存目录」后，按子目录名找到样本。日志不包含响应原文。
 - **隐私**：样本以明文保存在本机，响应体可能包含对话、代码和敏感内容，不额外记录请求正文、密钥、Cookie、请求头或 URL。请妥善保管，排查结束后手动清理。关闭开关或清除浏览器 Profile 都不会删除已保存的样本。

@@ -1,4 +1,4 @@
-import type { LogEntry, NetworkEnd, NetworkStats } from "./types";
+import type { LogEntry, NetworkEnd, NetworkStats, NetworkTiming } from "./types";
 
 const endLabels = { load: "加载结束", abort: "已中断", error: "传输错误", timeout: "超时" };
 const skipLabels = { urlMismatch: "响应地址不匹配", nonTextResponseType: "非文本响应" };
@@ -46,9 +46,51 @@ interface Row {
   wide?: boolean;
 }
 
+const signedMs = new Intl.NumberFormat("zh-CN", { useGrouping: false, maximumFractionDigits: 4, signDisplay: "exceptZero" });
+
+function timingRows(t: NetworkTiming, offsets?: number[]): Row[] {
+  const rows: Row[] = [];
+  const events = [
+    { key: "before_click_seq", name: "点击前", seq: t.before_click_seq },
+    { key: "click_seq", name: "点击事件", seq: t.click_seq },
+    { key: "after_click_seq", name: "点击后", seq: t.after_click_seq },
+    { key: "request_seq", name: "请求", seq: t.request_seq },
+  ].flatMap(({ key, name, seq }) => typeof seq === "number" ? [{ key, name, seq }] : [])
+    .sort((a, b) => a.seq - b.seq);
+  if (events.length) {
+    rows.push({
+      key: events.map(e => e.key).join(" "), label: "MAIN 事件顺序", wide: true,
+      value: events.map(e => e.name + " #" + e.seq).join(" → "),
+    });
+  }
+  if (t.stream_id !== undefined) rows.push({ key: "stream_id", label: "观测流 ID", value: String(t.stream_id) });
+  function milliseconds(key: keyof NetworkTiming, label: string) {
+    const ms = t[key];
+    if (typeof ms !== "number") return;
+    rows.push({ key, label, value: signedMs.format(ms) + " 毫秒" });
+  }
+  milliseconds("main_offset_ms", "MAIN 请求偏移");
+  milliseconds("clock_gap_ms", "同步采样差");
+  milliseconds("delivery_ms", "消息到达差");
+  milliseconds("first_chunk_ms", "请求到首块");
+  milliseconds("first_text_ms", "请求到首段正文");
+  if (rows.length) {
+    const negative = offsets?.some(ms => ms < 0) ||
+      [t.main_offset_ms, t.clock_gap_ms, t.delivery_ms].some(ms => ms !== undefined && ms < 0);
+    rows.push({
+      key: "timing", label: "计时说明", wide: true,
+      value: "MAIN 在网页内测量请求相对点击前标记的偏移。同步采样差和消息到达差跨越网页与扩展，含调用或传递耗时。" +
+        (negative ? "负值不能单独证明时钟异常，请结合 MAIN 序号判断先后。" : ""),
+    });
+  }
+  if (t.truncated) rows.push({ key: "truncated", label: "时序记录", value: "已截断" });
+  return rows;
+}
+
 export function networkReport(entry: LogEntry) {
   const n = entry.details.network;
-  if (!n || (entry.event !== "gateway.chat_dispatched" && entry.event !== "gateway.chat_end")) return;
+  const timing = entry.details.timing;
+  if ((!n && !timing) || (entry.event !== "gateway.chat_dispatched" && entry.event !== "gateway.chat_end")) return;
 
   const groups: { title: string; rows: Row[] }[] = [];
   let rows: Row[] = [];
@@ -61,6 +103,12 @@ export function networkReport(entry: LogEntry) {
     if (typeof value === "number") rows.push({ key, label, value: unit ? value + " " + unit : String(value) });
   }
 
+  const title = "processSession 网络诊断";
+  if (timing) {
+    const timingDetails = timingRows(timing, n?.offsets_ms);
+    if (timingDetails.length) groups.push({ title: "发送时序", rows: timingDetails });
+  }
+  if (!n) return { title, note: "", groups };
   if (n.requests !== undefined) {
     group("网络捕获");
     add("requests", "请求总数", "次");
@@ -85,14 +133,14 @@ export function networkReport(entry: LogEntry) {
     add("filtered_control", "含控制字符", "段");
 
     group("请求关联");
-    add("early", "提前发起", "次");
+    add("early", timing ? "早于容差窗口" : "提前发起", "次");
     add("accepted", "候选请求", "次");
     if (n.offsets_ms?.length) {
       const offsets = n.offsets_ms.map(ms => (ms > 0 ? "+" : "") + ms).join("、");
-      rows.push({ key: "offsets_ms", label: "请求相对点击偏移", value: offsets + " 毫秒", wide: true });
+      rows.push({ key: "offsets_ms", label: timing ? "跨环境请求偏移" : "请求相对点击偏移", value: offsets + " 毫秒", wide: true });
     }
     add("selected_id", "选中流 ID");
-    add("first_text_ms", "首段文本延迟", "毫秒");
+    add("first_text_ms", timing ? "点击到首段正文" : "首段文本延迟", "毫秒");
     add("snapshots", "候选流快照", "个");
     add("dropped_snapshots", "未关联快照", "个");
     add("rejected_texts", "文本过滤丢弃", "个");
@@ -110,5 +158,5 @@ export function networkReport(entry: LogEntry) {
   add("gateway_deltas", "网关接收片段", "个");
   add("gateway_bytes", "网关接收量", "字节");
 
-  return { title: "processSession 网络诊断", note: diagnosticNote(n, entry), groups };
+  return { title, note: diagnosticNote(n, entry), groups };
 }

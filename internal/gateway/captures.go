@@ -173,7 +173,7 @@ func excludedStatus(status int) bool {
 	return status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusTooManyRequests
 }
 
-func (c *failureCapture) persist(start time.Time, details logs.Details) {
+func (c *failureCapture) persist(start time.Time, details logs.Details, events []timingEvent) {
 	s := c.server
 	s.captureWrites.RLock()
 	defer s.captureWrites.RUnlock()
@@ -207,7 +207,7 @@ func (c *failureCapture) persist(start time.Time, details logs.Details) {
 		}
 	}
 
-	name, err := c.save(ctx, start, details)
+	name, err := c.save(ctx, start, details, events)
 	if err != nil {
 		if ctx.Err() == nil {
 			details["capture_error"] = "异常响应保存失败，请检查磁盘空间和目录权限"
@@ -218,7 +218,7 @@ func (c *failureCapture) persist(start time.Time, details logs.Details) {
 	details["capture_truncated"] = c.truncated
 }
 
-func (c *failureCapture) save(ctx context.Context, start time.Time, details logs.Details) (string, error) {
+func (c *failureCapture) save(ctx context.Context, start time.Time, details logs.Details, events []timingEvent) (string, error) {
 	base := c.server.opts.CaptureDir
 	if err := os.MkdirAll(base, 0700); err != nil {
 		return "", err
@@ -253,7 +253,7 @@ func (c *failureCapture) save(ctx context.Context, start time.Time, details logs
 	}
 	metadata, err := json.MarshalIndent(logs.Details{
 		"started_at": start, "ended_at": time.Now(), "details": details,
-		"streams": c.streams, "truncated": c.truncated,
+		"streams": c.streams, "truncated": c.truncated, "timing_events": events,
 	}, "", "  ")
 	if err != nil {
 		return "", err

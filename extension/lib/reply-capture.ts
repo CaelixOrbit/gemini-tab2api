@@ -1,6 +1,7 @@
 import type { Browser } from 'wxt/browser';
 import * as dom from './gemini-dom';
 import type { FailureCapture } from './failure-capture';
+import { sample, type RequestTiming } from './timing';
 import { NetworkDiagnostic } from './network-stats';
 import { isReplyText } from './process-session';
 import { ReplyBuffer, ReplyInconsistentError } from './reply-buffer';
@@ -15,6 +16,7 @@ export type Run = {
   reply: ReplyBuffer;
   inconsistency?: ReplyInconsistentError;
   network: NetworkDiagnostic;
+  timing?: RequestTiming;
   recording?: FailureCapture;
   submittedAt?: number;
   submittedEpoch?: number;
@@ -89,9 +91,11 @@ export function observeReplies(
   window.addEventListener('message', (event: MessageEvent<NetMessage | null>) => {
     if (event.source !== window || event.origin !== location.origin) return;
     const data = event.data;
+    const received = data?.phase === 'request' ? sample() : undefined;
     const run = current();
     if (data?.source !== NET_SOURCE || data.endpoint !== 'process_session' || !run ||
         !Number.isSafeInteger(data.id) || data.id <= 0 || (data.transport !== 'fetch' && data.transport !== 'xhr')) return;
+    try { run.timing?.observe(data, received); } catch { /* Tracing is advisory. */ }
     if (run.controller.signal.aborted) {
       // Include in-flight decoder totals in the final cancellation report,
       // without forwarding any more text or recording unrelated new requests.

@@ -1,3 +1,4 @@
+import type { RequestTiming } from './timing';
 import { confirmLease } from './tab-clock';
 import type { Attachment, ChatStage } from './protocol';
 import { uploadAttachments } from './gemini-attachments';
@@ -48,8 +49,8 @@ function insertPrompt(editor: HTMLElement, prompt: string): void {
 }
 
 export async function submit(
-  requestId: string, prompt: string, model: string, effort: string, signal: AbortSignal, beforeClick: () => void,
-  attachments: readonly Attachment[], progress: (stage: ChatStage) => void,
+  requestId: string, prompt: string, model: string, effort: string, signal: AbortSignal, beforeClick: () => number,
+  attachments: readonly Attachment[], progress: (stage: ChatStage) => void, timing?: RequestTiming,
 ): Promise<() => boolean> {
   const root = document.documentElement;
   const url = location.href;
@@ -83,7 +84,9 @@ export async function submit(
   if (document.documentElement !== root || location.href !== url || editorIn() !== editor || hasEditorDraft(editor)) {
     throw editorError;
   }
+  timing?.mark('input_start');
   insertPrompt(editor, prompt);
+  timing?.mark('input_end');
 
   progress('send_button');
   const sendError = uiError('The Gemini send button is unavailable.');
@@ -104,6 +107,7 @@ export async function submit(
     prior = current;
     return stable ? current : undefined;
   }, 8_000, signal, sendError);
+  timing?.mark('button_ready');
   // A suspended page can resume long after the gateway cancelled its lease.
   const active = await confirmLease(requestId, signal);
   signal.throwIfAborted();
@@ -111,8 +115,13 @@ export async function submit(
   requireQuotaAvailable(editor);
   if (matchingButton() !== button) throw sendError;
   progress('click');
-  beforeClick();
-  button.click();
+  const submittedAt = beforeClick();
+  timing?.mark('before_click', button, submittedAt);
+  try {
+    button.click();
+  } finally {
+    timing?.mark('after_click');
+  }
   // Only the same, previously populated editor can prove that the draft cleared.
   return () => expected.length > 0 && document.documentElement === root && location.href === url &&
     readyEditor() === editor && !hasEditorDraft(editor);

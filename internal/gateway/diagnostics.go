@@ -91,7 +91,7 @@ func (d *chatDiagnostic) end(outcome, reason string, fault *apiError) {
 	maps.Copy(details, progress)
 	if d.capture != nil && ((outcome == "error" && fault != nil && captureFailure(code, status)) ||
 		(outcome == "cancelled" && reason == "client_cancelled")) {
-		d.capture.persist(d.start, details)
+		d.capture.persist(d.start, details, d.progress.timingEvents())
 	}
 	d.logger.Record(level, "gateway.chat_end", message, details)
 }

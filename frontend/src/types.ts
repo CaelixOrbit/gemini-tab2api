@@ -61,6 +61,20 @@ export interface NetworkEnd {
   matched: number;
 }
 
+export interface NetworkTiming {
+  before_click_seq?: number;
+  click_seq?: number;
+  after_click_seq?: number;
+  stream_id?: number;
+  request_seq?: number;
+  main_offset_ms?: number;
+  clock_gap_ms?: number;
+  delivery_ms?: number;
+  first_chunk_ms?: number;
+  first_text_ms?: number;
+  truncated?: boolean;
+}
+
 export interface NetworkStats {
   requests?: number;
   fetch_requests?: number;
@@ -103,6 +117,7 @@ export interface LogEntry {
   message: string;
   details: {
     network?: NetworkStats;
-    [key: string]: string | number | boolean | NetworkStats | undefined;
+    timing?: NetworkTiming;
+    [key: string]: string | number | boolean | NetworkStats | NetworkTiming | undefined;
   };
 }

@@ -456,6 +456,10 @@ export function createChatScheduler() {
         const chat = chats.get(message.event.requestId);
         if (!chat || chat.port !== port) return;
         const { event } = message;
+        if (event.type === 'ext:timing') {
+          transmit(chat.connection, event);
+          return;
+        }
         if (chat.recycling && event.type !== 'ext:network_stats') return;
         if (event.type === 'ext:capture') {
           if (!chat.captureFailures || chat.cancelling) return;

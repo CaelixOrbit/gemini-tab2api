@@ -25,18 +25,29 @@ export type NetworkStats = StreamTotals & {
     bytes: number; matched: number }[];
 };
 
+export type ClockSample = { origin: number; now: number; wall: number };
+export type MainStamp = { seq: number; main: ClockSample };
+export type Timing = MainStamp & {
+  kind: 'input_start' | 'input_end' | 'button_ready' | 'before_click' | 'click' | 'after_click'
+    | 'xhr_open' | 'xhr_send' | 'fetch' | 'first_chunk' | 'first_text' | 'end';
+  streamId?: number;
+  transport?: Transport;
+  isolated?: ClockSample;
+  received?: ClockSample;
+};
+
 export type NetMessage = {
   source: typeof NET_SOURCE;
   endpoint: 'process_session';
   id: number;
   transport: Transport;
 } & (
-  | { phase: 'request'; startedAt: number; captureId?: string }
+  | { phase: 'request'; startedAt: number; captureId?: string; opened?: MainStamp; sent?: MainStamp }
   | { phase: 'raw'; data: string }
   | { phase: 'truncated' }
   | { phase: 'snapshot'; text: string }
-  | { phase: 'stats'; totals: StreamTotals }
-  | { phase: 'end'; reason: EndReason; httpStatus?: number; skip?: SkipReason; totals: StreamTotals }
+  | { phase: 'stats'; totals: StreamTotals; firstChunk?: MainStamp; firstText?: MainStamp }
+  | { phase: 'end'; ended?: MainStamp; reason: EndReason; httpStatus?: number; skip?: SkipReason; totals: StreamTotals }
 );
 
 export type Attachment = { filename: string; mime_type: string; base64: string };
@@ -90,6 +101,7 @@ export type CaptureFrame = {
   kind: 'raw' | 'text' | 'truncated'; data: string;
 };
 export type TabEvent = Terminal | CaptureFrame
+  | { type: 'ext:timing'; requestId: string; timing: Timing }
   | { type: 'ext:network_stats'; requestId: string; network: NetworkStats }
   | { type: 'ext:chat_progress'; requestId: string; stage: ChatStage; visibility: DocumentVisibilityState; focused: boolean }
   | { type: 'ext:stream_delta'; requestId: string; channel: 'text'; delta: string };

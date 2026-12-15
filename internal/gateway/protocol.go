@@ -45,6 +45,7 @@ type quotaStatus struct {
 }
 
 type extensionMessage struct {
+	Timing          json.RawMessage `json:"timing"`
 	StreamID        uint64          `json:"streamId"`
 	Transport       string          `json:"transport"`
 	Kind            string          `json:"kind"`

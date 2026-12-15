@@ -95,6 +95,10 @@ func (s *Server) dispatch(ext *extension, msg extensionMessage) *chatRun {
 		if run := ext.runs[msg.RequestID]; run != nil && !run.finished() && s.captures[run.capture] {
 			run.capture.appendLocked(msg)
 		}
+	case "ext:timing":
+		if run := ext.runs[msg.RequestID]; run != nil && run.progress != nil && !run.finished() {
+			run.progress.updateTiming(msg.Timing)
+		}
 	case "ext:network_stats":
 		if run := ext.runs[msg.RequestID]; run != nil && run.progress != nil && !run.finished() {
 			run.progress.updateNetwork(msg.Network)

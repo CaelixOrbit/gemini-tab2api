@@ -1,6 +1,7 @@
+import { installMarkers, stamp } from '../lib/timing';
 import { processSessionUrl, ProcessSessionDecoder } from '../lib/process-session';
 import { MAX_STREAMS, RAW_BYTES, splitCapture } from '../lib/failure-capture';
-import { CAPTURE_CONTROL, isSuccess, NET_SOURCE, type EndReason, type NetMessage, type SkipReason, type StreamTotals, type Transport } from '../lib/protocol';
+import { CAPTURE_CONTROL, isSuccess, NET_SOURCE, type EndReason, type MainStamp, type NetMessage, type SkipReason, type StreamTotals, type Transport } from '../lib/protocol';
 
 const utf8 = new TextEncoder();
 type SkippedRpc = { method: string };
@@ -63,6 +64,7 @@ export default defineContentScript({
   world: 'MAIN',
   noScriptStartedPostMessage: true,
   main() {
+    try { installMarkers(); } catch { /* Network capture works without markers. */ }
     let sequence = 0;
     let recording: { id: string; remaining: number; streams: number } | undefined;
     // Scope response copying to a single run. A late stream from the previous
@@ -74,7 +76,7 @@ export default defineContentScript({
       else if (recording?.id === id.slice(1)) recording = undefined;
     });
     const post = (message: NetMessage) => window.postMessage(message, location.origin);
-    function track(transport: Transport): Capture {
+    function track(transport: Transport, opened?: MainStamp): Capture {
       const base = { source: NET_SOURCE, endpoint: 'process_session', id: ++sequence, transport } as const;
       const decoder = new ProcessSessionDecoder();
       let chunks = 0;
@@ -115,12 +117,16 @@ export default defineContentScript({
         }
       }
 
-      post({ ...base, phase: 'request', startedAt: performance.timeOrigin + performance.now(), captureId: session?.id });
+      const now = performance.now();
+      const startedAt = performance.timeOrigin + now;
+      post({ ...base, phase: 'request', startedAt, captureId: session?.id, opened, sent: stamp(now) });
       return {
         recording: () => enabled && session === recording && !clipped,
         raw,
         push(chunk, byteLength) {
+          let firstChunk: MainStamp | undefined;
           if (byteLength || (byteLength === undefined && chunk)) {
+            if (!chunks) firstChunk = stamp();
             chunks++;
             if (byteLength !== undefined) bytes += byteLength;
             else {
@@ -132,11 +138,12 @@ export default defineContentScript({
           }
           if (chunk && enabled) raw(chunk);
           const texts = chunk ? decoder.push(chunk) : [];
+          const firstText = !snapshots && texts.length ? stamp() : undefined;
           const now = performance.now();
           // The run can complete before stream end. Publish this batch's totals
           // before its snapshots, even inside the normal stats throttle window.
-          if (texts.length || now - lastReport >= 250) {
-            post({ ...base, phase: 'stats', totals: totals() });
+          if (firstChunk || texts.length || now - lastReport >= 250) {
+            post({ ...base, phase: 'stats', totals: totals(), firstChunk, firstText });
             lastReport = now;
           }
           for (const text of texts) {
@@ -146,7 +153,7 @@ export default defineContentScript({
         },
         end(reason, httpStatus, skipReason) {
           if (carry) raw('', true);
-          post({ ...base, phase: 'end', reason, totals: totals(), skip: skipReason, ...(httpStatus === undefined ? {} : { httpStatus }) });
+          post({ ...base, phase: 'end', ended: stamp(), reason, totals: totals(), skip: skipReason, ...(httpStatus === undefined ? {} : { httpStatus }) });
           console.info('[gt2a:hook] stream_end', {
             id: base.id, transport, reason, httpStatus, chunks, bytes, snapshots, decodeStats: decoder.stats,
             ...(skipReason ? { skipReason } : {}),
@@ -180,14 +187,14 @@ export default defineContentScript({
     const send = xhr.send;
     const abort = xhr.abort;
     type Observation = { read(): void; finish(reason: EndReason): void };
-    type RequestState = { skipped?: SkippedRpc; observation?: Observation };
+    type RequestState = { opened?: MainStamp; skipped?: SkippedRpc; observation?: Observation };
     const requests = new WeakMap<XMLHttpRequest, RequestState>();
     xhr.open = function (method, url, ...rest: [boolean?, (string | null)?, (string | null)?]) {
       const previous = requests.get(this);
       previous?.observation?.read();
       // open() resets the previous response and may synchronously dispatch
       // OPENED, whose handler can call send() on the new request immediately.
-      if (typeof method === 'string' && method.toUpperCase() === 'GET' && processSessionUrl(url)) requests.set(this, {});
+      if (typeof method === 'string' && method.toUpperCase() === 'GET' && processSessionUrl(url)) requests.set(this, { opened: stamp() });
       else {
         const skipped = skippedRpc(method, url);
         if (skipped) requests.set(this, { skipped });
@@ -216,7 +223,7 @@ export default defineContentScript({
         if (request?.skipped) console.info('[gt2a:hook] skipped', { transport: 'xhr', ...request.skipped });
         return result;
       }
-      const capture = track('xhr');
+      const capture = track('xhr', request.opened);
       let offset = 0;
       let status: number | undefined;
       let skipReason: SkipReason | undefined;
