@@ -1,13 +1,14 @@
 import { RequestTiming } from './timing';
 import { FailureCapture } from './failure-capture';
-import { delay } from './tab-clock';
+import { confirmLease, delay } from './tab-clock';
 import type { Browser } from 'wxt/browser';
 import * as dom from './gemini-dom';
 import { submit } from './gemini-submit';
 import { ReplyInconsistentError } from './reply-buffer';
 import { createRun, markSubmitted, observeReplies, type Run } from './reply-capture';
 import {
-  GEMINI_APP, GEMINI_CONVERSATION, isGeminiApp, quotaStreamError, type ChatStage, type FromTab, type RunChat, type Terminal,
+  GEMINI_APP, GEMINI_CONVERSATION, isGeminiApp, NET_SOURCE, quotaStreamError,
+  type ChatStage, type FromTab, type NetMessage, type RunChat, type Terminal, type Transport,
 } from './protocol';
 
 type Port = Browser.runtime.Port;
@@ -46,9 +47,10 @@ async function waitForReply(
     if (!confirmed) {
       // A candidate XHR can abort empty with the original draft still present.
       // Never retry the click: a delayed submission could otherwise post twice.
-      if (!run.capture && !generating && draftCleared()) clearedSince ??= now;
+      const started = run.capture || generating || run.generationStarted;
+      if (!started && draftCleared()) clearedSince ??= now;
       else clearedSince = undefined;
-      if (run.capture || generating || (clearedSince !== undefined && now - clearedSince >= 300)) {
+      if (started || (clearedSince !== undefined && now - clearedSince >= 300)) {
         confirmed = true;
         if (!run.capture) progress('wait_response');
       } else {
@@ -99,6 +101,26 @@ export function createChatRunner(
   reportReady: () => void,
 ) {
   let active: Run | undefined;
+  let previous: { url: string; until: number; controller: AbortController } | undefined;
+
+  // Gemini can hide Stop before the selected stream ends. Track only that
+  // stream across the gap between leases, without keeping its reply or Run.
+  function watchStream(url: string, id: number, transport: Transport) {
+    previous?.controller.abort();
+    const controller = new AbortController();
+    const grace = 2_500;
+    previous = { url, until: performance.now() + grace, controller };
+    window.addEventListener('message', event => {
+      if (event.source !== window || event.origin !== location.origin) return;
+      const data = event.data as NetMessage;
+      if (data?.source === NET_SOURCE && data.endpoint === 'process_session' && data.phase === 'end' &&
+          data.id === id && data.transport === transport) controller.abort();
+    }, { signal: controller.signal });
+    void delay(grace, controller.signal).then(() => {
+      controller.abort();
+      if (previous?.controller === controller) previous = undefined;
+    });
+  }
 
   function progress(run: Run, stage: ChatStage) {
     send({ type: 'tab:event', event: {
@@ -157,6 +179,18 @@ export function createChatRunner(
       progress(run, 'page_ready');
       dom.requireQuotaAvailable();
       requireAppPage(request.conversationUrl);
+      if (previous?.url === request.conversationUrl && performance.now() < previous.until) {
+        const done = AbortSignal.any([signal, previous.controller.signal]);
+        if (!done.aborted) await new Promise<void>(resolve => {
+          done.addEventListener('abort', () => resolve(), { once: true });
+        });
+        signal.throwIfAborted();
+        const leased = await confirmLease(requestId, signal);
+        signal.throwIfAborted();
+        if (!leased) throw dom.uiError('The Gemini request is no longer active.');
+        dom.requireQuotaAvailable();
+        requireAppPage(request.conversationUrl);
+      }
       const draftCleared = await submit(requestId, request.prompt, request.model, request.reasoningEffort, signal, () => {
         requireAppPage(request.conversationUrl);
         const submittedAt = performance.now();
@@ -176,6 +210,10 @@ export function createChatRunner(
         ...(GEMINI_CONVERSATION.test(url) ? { conversationUrl: url } : {}),
         ...(quota?.reached ? { quota } : {}),
       };
+      const id = run.network.selectedStreamId;
+      if (terminal.conversationUrl && id !== undefined && run.capture && !run.capture.ended) {
+        watchStream(terminal.conversationUrl, id, run.capture.transport);
+      }
     } catch (error) {
       if (signal.aborted) {
         if (run.submittedAt !== undefined && !await stopSubmitted(run, request.conversationUrl).catch(() => false)) {

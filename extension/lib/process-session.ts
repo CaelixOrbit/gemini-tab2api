@@ -1,6 +1,7 @@
 const ENDPOINT = 'https://geminiweb-pa.clients6.google.com/v1/processSession';
 const MAX_TOKEN = 4 * 1024 * 1024;
-const TEXT_PATH = [2, 7, 1, 4, 4, 5, 2, 1];
+const MESSAGE_PATH = [2, 7, 1, 4, 4];
+const TEXT_PATH = [5, 2, 1];
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 type Cursor = { offset: number };
@@ -71,21 +72,23 @@ function fields(bytes: Uint8Array, field: number): Uint8Array[] {
   return matches;
 }
 
-function snapshots(token: string, stats: DecodeStats): string[] {
-  let bytes: Uint8Array;
+function decodeToken(token: string, stats: DecodeStats): Uint8Array | undefined {
   try {
     if (token.includes('\\')) token = JSON.parse(`"${token}"`);
     if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(token)) {
       stats.badBase64++;
-      return [];
+      return;
     }
     const binary = atob(token.replaceAll('-', '+').replaceAll('_', '/'));
-    bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    return Uint8Array.from(binary, (char) => char.charCodeAt(0));
   } catch {
     stats.badBase64++;
-    return [];
+    return;
   }
-  const leaves = TEXT_PATH.reduce((level, field) => level.flatMap((parent) => fields(parent, field)), [bytes]);
+}
+
+function snapshots(messages: Uint8Array[], stats: DecodeStats): string[] {
+  const leaves = TEXT_PATH.reduce((level, field) => level.flatMap((parent) => fields(parent, field)), messages);
   if (leaves.length === 0) stats.noLeaf++;
   return leaves.flatMap((leaf) => {
     try {
@@ -104,7 +107,26 @@ function snapshots(token: string, stats: DecodeStats): string[] {
   });
 }
 
+function matchesId(bytes: Uint8Array, prefix: string) {
+  // Check the wire shape in place. Do not retain or forward any identifier.
+  return bytes.length === prefix.length + 16 && bytes.every((byte, i) =>
+    i < prefix.length ? byte === prefix.charCodeAt(i) :
+      (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102));
+}
+
+function generationFrame(message: Uint8Array): boolean {
+  // All three IDs and the empty text leaf must belong to the same message.
+  return fields(message, 2).some(ids =>
+    fields(ids, 1).some(value => matchesId(value, 'c_')) &&
+    fields(ids, 2).some(value => matchesId(value, 'r_'))) &&
+    fields(message, 5).some(reply =>
+      fields(reply, 1).some(value => matchesId(value, 'rc_')) &&
+      fields(reply, 2).some(body => fields(body, 1).some(value => !value.length)));
+}
+
 export class ProcessSessionDecoder {
+  #generationStarted = false;
+  #tail: 'none' | 'marker' | 'complete' = 'none';
   #quoted = false;
   #escaped = false;
   #size = 0;
@@ -115,6 +137,36 @@ export class ProcessSessionDecoder {
 
   get stats(): Readonly<DecodeStats> {
     return { ...this.#stats };
+  }
+
+  get generationStarted(): boolean {
+    return this.#generationStarted;
+  }
+
+  get complete(): boolean {
+    return this.#tail === 'complete' && !this.#quoted;
+  }
+
+  #decode(token: string): string[] {
+    // A final empty .4 must immediately follow an empty .2.7.1.4.4.52
+    // on this decoder. Every subsequent token invalidates the pair.
+    const marker = this.#tail === 'marker';
+    this.#tail = 'none';
+    const bytes = decodeToken(token, this.#stats);
+    if (!bytes) return [];
+    const messages = MESSAGE_PATH.reduce<Uint8Array[]>(
+      (level, field) => level.flatMap(parent => fields(parent, field)), [bytes]);
+    const texts = snapshots(messages, this.#stats);
+    if (!this.#generationStarted && !this.#stats.matched && messages.some(generationFrame)) {
+      this.#generationStarted = true;
+    }
+    if (marker && bytes.length === 2 && bytes[0] === 0x22 && bytes[1] === 0) {
+      this.#tail = 'complete';
+    } else if (this.#stats.matched > 0 && !texts.length && messages.length === 1 &&
+        fields(messages[0]!, 52).some(field => field.length === 0)) {
+      this.#tail = 'marker';
+    }
+    return texts;
   }
 
   push(chunk: string): string[] {
@@ -135,7 +187,9 @@ export class ProcessSessionDecoder {
         this.#append(chunk, start, i);
         this.#stats.tokens++;
         if (this.#size <= MAX_TOKEN) {
-          for (const text of snapshots(this.#pieces.join(''), this.#stats)) texts.push(text);
+          for (const text of this.#decode(this.#pieces.join(''))) texts.push(text);
+        } else {
+          this.#tail = 'none';
         }
         this.#quoted = false;
         this.#size = 0;

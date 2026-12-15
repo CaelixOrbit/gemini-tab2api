@@ -137,13 +137,15 @@ export default defineContentScript({
             }
           }
           if (chunk && enabled) raw(chunk);
+          const wasGenerating = decoder.generationStarted;
           const texts = chunk ? decoder.push(chunk) : [];
+          const generationStarted = !wasGenerating && decoder.generationStarted;
           const firstText = !snapshots && texts.length ? stamp() : undefined;
           const now = performance.now();
           // The run can complete before stream end. Publish this batch's totals
           // before its snapshots, even inside the normal stats throttle window.
-          if (firstChunk || texts.length || now - lastReport >= 250) {
-            post({ ...base, phase: 'stats', totals: totals(), firstChunk, firstText });
+          if (generationStarted || firstChunk || texts.length || now - lastReport >= 250) {
+            post({ ...base, phase: 'stats', totals: totals(), firstChunk, firstText, generationStarted });
             lastReport = now;
           }
           for (const text of texts) {
@@ -153,7 +155,7 @@ export default defineContentScript({
         },
         end(reason, httpStatus, skipReason) {
           if (carry) raw('', true);
-          post({ ...base, phase: 'end', ended: stamp(), reason, totals: totals(), skip: skipReason, ...(httpStatus === undefined ? {} : { httpStatus }) });
+          post({ ...base, phase: 'end', ended: stamp(), complete: decoder.complete, reason, totals: totals(), skip: skipReason, ...(httpStatus === undefined ? {} : { httpStatus }) });
           console.info('[gt2a:hook] stream_end', {
             id: base.id, transport, reason, httpStatus, chunks, bytes, snapshots, decodeStats: decoder.stats,
             ...(skipReason ? { skipReason } : {}),

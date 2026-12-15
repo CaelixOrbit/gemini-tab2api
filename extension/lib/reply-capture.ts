@@ -22,6 +22,7 @@ export type Run = {
   submittedEpoch?: number;
   snapshotAt?: number;
   loadedAt?: number;
+  generationStarted?: boolean;
   lastNetworkId: number;
   candidates: Map<number, Capture>;
   pending: Map<number, { transport: Transport; startedAt: number }>;
@@ -112,7 +113,13 @@ export function observeReplies(
     }
     if (data.phase === 'raw' || data.phase === 'truncated') return;
     run.network.observe(data, run.submittedAt !== undefined);
-    if (data.phase === 'stats') return;
+    if (data.phase === 'stats') {
+      // Only live candidates admitted by this run can confirm the click.
+      // This observation never locks the response stream or marks it complete.
+      if (data.generationStarted === true && run.submittedAt !== undefined &&
+          run.candidates.get(data.id)?.transport === data.transport) run.generationStarted = true;
+      return;
+    }
     // A rewrite of emitted text is terminal. Later frames can only add diagnostics.
     if (run.inconsistency) {
       if (data.phase === 'snapshot') run.stats.droppedSnapshots++;
@@ -184,11 +191,14 @@ export function observeReplies(
         return;
       }
       if (data.httpStatus === undefined || isSuccess(data.httpStatus)) {
-        if (data.reason === 'abort') return;
-        if (data.reason === 'load') {
+        // Gemini may abort a completed stream after its ordered terminal pair.
+        // The selected capture and an explicit successful HTTP status are required.
+        if (data.reason === 'load' || (data.reason === 'abort' && data.httpStatus !== undefined &&
+            data.complete === true && !data.skip && run.capture === capture)) {
           run.loadedAt = performance.now();
           return;
         }
+        if (data.reason === 'abort') return;
       }
       run.failure = transportError(data);
     }

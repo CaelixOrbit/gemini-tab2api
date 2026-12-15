@@ -46,8 +46,8 @@ export type NetMessage = {
   | { phase: 'raw'; data: string }
   | { phase: 'truncated' }
   | { phase: 'snapshot'; text: string }
-  | { phase: 'stats'; totals: StreamTotals; firstChunk?: MainStamp; firstText?: MainStamp }
-  | { phase: 'end'; ended?: MainStamp; reason: EndReason; httpStatus?: number; skip?: SkipReason; totals: StreamTotals }
+  | { phase: 'stats'; totals: StreamTotals; generationStarted?: boolean; firstChunk?: MainStamp; firstText?: MainStamp }
+  | { phase: 'end'; ended?: MainStamp; complete?: boolean; reason: EndReason; httpStatus?: number; skip?: SkipReason; totals: StreamTotals }
 );
 
 export type Attachment = { filename: string; mime_type: string; base64: string };

@@ -61,6 +61,8 @@ export class NetworkDiagnostic {
     });
   }
 
+  get selectedStreamId() { return this.selectedId; }
+
   firstText(id: number, submittedAt: number) {
     this.selectedId = id;
     this.firstTextMs = Math.max(0, Math.round(performance.now() - submittedAt));
