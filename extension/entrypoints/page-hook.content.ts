@@ -76,7 +76,7 @@ export default defineContentScript({
           filtered_control: stats.filteredControl, matched: stats.matched,
         };
       }
-      post({ ...base, phase: 'request', startedAt: performance.now() });
+      post({ ...base, phase: 'request', startedAt: performance.timeOrigin + performance.now() });
       return {
         push(chunk, byteLength) {
           if (byteLength || (byteLength === undefined && chunk)) {

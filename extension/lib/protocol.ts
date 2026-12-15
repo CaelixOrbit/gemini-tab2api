@@ -4,6 +4,7 @@ export const GEMINI_PREFIX = 'https://gemini.google.com/';
 export const GEMINI_APP = `${GEMINI_PREFIX}app`;
 export const GEMINI_CONVERSATION = /^https:\/\/gemini\.google\.com\/app\/[a-zA-Z\d_-]+$/;
 export const RESUME_CONVERSATIONS = 'resumeConversations';
+export const EARLY_REQUEST_GRACE_MS = 30;
 export const isGeminiApp = (url = '') => url === GEMINI_APP || GEMINI_CONVERSATION.test(url);
 
 export type Transport = 'fetch' | 'xhr';

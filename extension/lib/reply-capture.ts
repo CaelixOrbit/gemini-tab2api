@@ -3,7 +3,7 @@ import * as dom from './gemini-dom';
 import { NetworkDiagnostic } from './network-stats';
 import { isReplyText } from './process-session';
 import { ReplyBuffer, ReplyInconsistentError } from './reply-buffer';
-import { isSuccess, NET_SOURCE, type EndReason, type NetMessage, type RunChat, type Transport } from './protocol';
+import { EARLY_REQUEST_GRACE_MS, isSuccess, NET_SOURCE, type EndReason, type NetMessage, type RunChat, type Transport } from './protocol';
 
 type Port = Browser.runtime.Port;
 type Capture = { transport: Transport; ended?: boolean };
@@ -15,6 +15,7 @@ export type Run = {
   inconsistency?: ReplyInconsistentError;
   network: NetworkDiagnostic;
   submittedAt?: number;
+  submittedEpoch?: number;
   snapshotAt?: number;
   loadedAt?: number;
   lastNetworkId: number;
@@ -55,9 +56,11 @@ export function createRun(message: RunChat, connection: Port): Run {
 }
 
 export function markSubmitted(run: Run, submittedAt: number) {
+  const submittedEpoch = performance.timeOrigin + submittedAt;
   run.submittedAt = submittedAt;
+  run.submittedEpoch = submittedEpoch;
   for (const [id, entry] of run.pending) {
-    if (entry.startedAt >= submittedAt - 2_000) {
+    if (entry.startedAt >= submittedEpoch - EARLY_REQUEST_GRACE_MS) {
       run.candidates.set(id, { transport: entry.transport });
       if (id > run.lastNetworkId) run.lastNetworkId = id;
       run.stats.accepted++;
@@ -94,7 +97,7 @@ export function observeReplies(
       if (data.phase === 'snapshot') run.stats.droppedSnapshots++;
       return;
     }
-    if (run.submittedAt === undefined) {
+    if (run.submittedAt === undefined || run.submittedEpoch === undefined) {
       if (data.phase === 'request') {
         run.stats.pending++;
         if (run.stats.pendingOffsets.length < 5) run.stats.pendingOffsets.push(Math.round(performance.now() - run.stats.createdAt));
@@ -104,11 +107,12 @@ export function observeReplies(
     }
     if (data.phase === 'request') {
       run.stats.requests++;
-      if (Number.isFinite(data.startedAt) && data.startedAt < run.submittedAt) {
+      const earliest = run.submittedEpoch - EARLY_REQUEST_GRACE_MS;
+      if (Number.isFinite(data.startedAt) && data.startedAt < earliest) {
         run.stats.early++;
-        if (run.stats.earlyOffsetsMs.length < 5) run.stats.earlyOffsetsMs.push(Math.round(data.startedAt - run.submittedAt));
+        if (run.stats.earlyOffsetsMs.length < 5) run.stats.earlyOffsetsMs.push(Math.round(data.startedAt - run.submittedEpoch));
       }
-      if (!run.capture && Number.isFinite(data.startedAt) && data.startedAt >= run.submittedAt && data.id > run.lastNetworkId) {
+      if (!run.capture && Number.isFinite(data.startedAt) && data.startedAt >= earliest && data.id > run.lastNetworkId) {
         run.lastNetworkId = data.id;
         run.candidates.set(data.id, { transport: data.transport });
         run.stats.accepted++;

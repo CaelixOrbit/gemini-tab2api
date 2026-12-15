@@ -1,5 +1,5 @@
 import type { Run } from './reply-capture';
-import type { NetMessage, NetworkStats, StreamTotals, Transport } from './protocol';
+import { EARLY_REQUEST_GRACE_MS, type NetMessage, type NetworkStats, type StreamTotals, type Transport } from './protocol';
 
 const utf8 = new TextEncoder();
 const emptyTotals: StreamTotals = {
@@ -73,7 +73,7 @@ export class NetworkDiagnostic {
 
   snapshot(run: Run, final: boolean): NetworkStats | undefined {
     const now = performance.now();
-    const { stats, submittedAt, reply } = run;
+    const { stats, submittedEpoch, reply } = run;
     if (!final && (now - this.lastReport < 250 || (!this.dirty && this.sawStop === stats.sawStop))) return;
     this.lastReport = now;
     this.dirty = false;
@@ -83,8 +83,8 @@ export class NetworkDiagnostic {
     const offsets: number[] = [];
     for (const stream of this.streams.values()) {
       if (stream.transport === 'fetch') fetchRequests++;
-      if (submittedAt === undefined || stream.startedAt < submittedAt) early++;
-      if (submittedAt !== undefined && offsets.length < 5) offsets.push(Math.round(stream.startedAt - submittedAt));
+      if (submittedEpoch === undefined || stream.startedAt < submittedEpoch - EARLY_REQUEST_GRACE_MS) early++;
+      if (submittedEpoch !== undefined && offsets.length < 5) offsets.push(Math.round(stream.startedAt - submittedEpoch));
     }
     return {
       ...this.totals, requests: this.streams.size, fetch_requests: fetchRequests, xhr_requests: this.streams.size - fetchRequests,
