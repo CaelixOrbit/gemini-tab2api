@@ -56,8 +56,15 @@ function clock(value?: ClockSample) {
   }
 }
 
+function readStamp(tick?: MainStamp): MainStamp | undefined {
+  if (!tick || !Number.isSafeInteger(tick.seq) || tick.seq <= 0) return;
+  const main = clock(tick.main);
+  if (main) return { seq: tick.seq, main };
+}
+
 // ISOLATED forwards only numeric fields and known event kinds, not arbitrary page data.
 export class RequestTiming {
+  private beforeClick?: { submittedAt: number; marker: MainStamp; lastSeq: number };
   private readonly seen = new Set<number>();
   private readonly streams = new Map<number, Transport>();
   private readonly emit: (timing: Timing) => void;
@@ -67,17 +74,23 @@ export class RequestTiming {
   }
 
   private record(kind: Timing['kind'], tick?: MainStamp, extra?: Omit<Timing, keyof MainStamp | 'kind'>) {
-    if (!tick || this.seen.size >= MAX_FORWARDED_EVENTS || !Number.isSafeInteger(tick.seq) || tick.seq <= 0 || this.seen.has(tick.seq)) return;
-    const main = clock(tick.main);
-    if (!main) return;
-    this.seen.add(tick.seq);
-    this.emit({ kind, seq: tick.seq, main, ...extra });
+    if (this.seen.size >= MAX_FORWARDED_EVENTS) return;
+    const valid = readStamp(tick);
+    if (!valid || this.seen.has(valid.seq)) return;
+    this.seen.add(valid.seq);
+    this.emit({ kind, ...valid, ...extra });
   }
 
   mark(kind: Mark, button?: HTMLButtonElement, submittedAt?: number) {
+    if (kind === 'before_click') this.beforeClick = undefined;
     const receive = (event: Event) => {
       try {
         const { marker, click } = JSON.parse((event as CustomEvent).detail);
+        // Keep the synchronous marker even if diagnostic forwarding is capped or fails.
+        if (kind === 'before_click' && submittedAt !== undefined && isolated) {
+          const tick = readStamp(marker);
+          if (tick) this.beforeClick = { submittedAt, marker: tick, lastSeq: tick.seq };
+        }
         if (kind === 'after_click') this.record('click', click);
         this.record(kind, marker, { isolated });
       } catch {
@@ -97,18 +110,43 @@ export class RequestTiming {
     }
   }
 
-  observe(data: NetMessage, received?: ClockSample) {
+  afterClickMarker(tick: MainStamp, submittedAt: number): boolean | undefined {
+    const before = this.beforeClick;
+    const sent = readStamp(tick);
+    if (!before || before.submittedAt !== submittedAt || !sent || sent.main.origin !== before.marker.main.origin) return;
+    return sent.seq > before.marker.seq && sent.main.now >= before.marker.main.now;
+  }
+
+  confirmEarlyRequest(data: Extract<NetMessage, { phase: 'request' }>, submittedAt: number): boolean {
+    const before = this.beforeClick;
+    if (!before || before.submittedAt !== submittedAt) return false;
+    const sent = readStamp(data.sent);
+    if (!sent || sent.seq <= before.lastSeq || sent.main.origin !== before.marker.main.origin ||
+        sent.main.now < before.marker.main.now || data.startedAt !== sent.main.origin + sent.main.now) return false;
+    before.lastSeq = sent.seq;
+    return true;
+  }
+
+  observe(data: NetMessage, received?: ClockSample, matchedId?: number) {
     if (this.seen.size >= MAX_FORWARDED_EVENTS) return;
     const { id: streamId, transport } = data;
-    if (data.phase === 'request') {
+    if (data.phase === 'uplink') {
+      const kind = data.stage === 'prompt' ? 'post_prompt' : data.stage === 'init' ? 'post_init' :
+        data.stage === 'close' ? 'post_close' : 'post_unknown';
+      this.record(kind, data.sent, matchedId === undefined ? undefined : { streamId: matchedId, matched: true });
+    } else if (data.phase === 'request') {
       if (this.streams.size >= MAX_FORWARDED_EVENTS || this.streams.has(streamId)) return;
       this.streams.set(streamId, transport);
       if (transport === 'xhr') this.record('xhr_open', data.opened, { streamId, transport });
-      this.record(transport === 'xhr' ? 'xhr_send' : 'fetch', data.sent, { streamId, transport, received });
+      this.record(transport === 'xhr' ? 'xhr_send' : 'fetch', data.sent, {
+        streamId, transport, received, ...(matchedId === streamId ? { matched: true } : {}),
+      });
     } else if (this.streams.get(streamId) === transport) {
       if (data.phase === 'stats') {
         this.record('first_chunk', data.firstChunk, { streamId, transport });
         this.record('first_text', data.firstText, { streamId, transport });
+        this.record('ack', data.ack, { streamId, transport });
+        this.record('done', data.done, { streamId, transport });
       } else if (data.phase === 'end') {
         this.record('end', data.ended, { streamId, transport });
         this.streams.delete(streamId);

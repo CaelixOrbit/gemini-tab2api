@@ -8,7 +8,7 @@ import { ReplyBuffer, ReplyInconsistentError } from './reply-buffer';
 import { EARLY_REQUEST_GRACE_MS, isSuccess, NET_SOURCE, type EndReason, type NetMessage, type RunChat, type Transport } from './protocol';
 
 type Port = Browser.runtime.Port;
-type Capture = { transport: Transport; ended?: boolean };
+type Capture = { transport: Transport; startedAt: number; channelId?: number; doneAt?: number; ended?: boolean };
 export type Run = {
   requestId: string;
   port: Port;
@@ -25,7 +25,9 @@ export type Run = {
   generationStarted?: boolean;
   lastNetworkId: number;
   candidates: Map<number, Capture>;
-  pending: Map<number, { transport: Transport; startedAt: number }>;
+  pending: Map<number, Capture>;
+  promptChannel?: number;
+  channelMatched?: boolean;
   slowAbort: boolean;
   capture?: Capture;
   failure?: dom.GeminiError;
@@ -66,13 +68,74 @@ export function markSubmitted(run: Run, submittedAt: number) {
   run.submittedAt = submittedAt;
   run.submittedEpoch = submittedEpoch;
   for (const [id, entry] of run.pending) {
-    if (entry.startedAt >= submittedEpoch - EARLY_REQUEST_GRACE_MS) {
-      run.candidates.set(id, { transport: entry.transport });
-      if (id > run.lastNetworkId) run.lastNetworkId = id;
-      run.stats.accepted++;
-    }
+    if (entry.startedAt >= submittedEpoch - EARLY_REQUEST_GRACE_MS) admit(run, id, entry);
+    else if (entry.channelId === undefined) run.pending.delete(id);
+  }
+}
+
+function admit(run: Run, id: number, entry: Capture) {
+  run.pending.delete(id);
+  run.candidates.set(id, entry);
+  run.lastNetworkId = Math.max(run.lastNetworkId, id);
+  run.stats.accepted++;
+  run.failure = undefined;
+}
+
+function channel(value?: number) {
+  return value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+// A prompt after this click supersedes time-only admission. Only live GETs
+// observed during this run can be promoted, never the previous turn's text.
+function observePrompt(run: Run, data: Extract<NetMessage, { phase: 'uplink' }>): number | undefined {
+  const id = channel(data.channelId);
+  if (data.stage !== 'prompt' || id === undefined || run.promptChannel !== undefined || run.capture ||
+      run.submittedAt === undefined || !run.timing?.afterClickMarker(data.sent, run.submittedAt)) return;
+  run.promptChannel = id;
+  for (const [streamId, entry] of run.candidates) {
+    if (entry.channelId !== id) run.candidates.delete(streamId);
+  }
+  // Closed or unrelated provisional streams must not skew all-interrupted detection.
+  run.stats.accepted = run.candidates.size;
+  run.interrupted = 0;
+  run.generationStarted = false;
+  for (const [streamId, entry] of run.pending) {
+    if (entry.channelId === id) admit(run, streamId, entry);
   }
   run.pending.clear();
+  if (run.candidates.size) {
+    run.channelMatched = true;
+    return Math.max(...run.candidates.keys());
+  }
+}
+
+function observeRequest(run: Run, data: Extract<NetMessage, { phase: 'request' }>): number | undefined {
+  const { id, transport, startedAt } = data;
+  if (!Number.isFinite(startedAt) || run.capture || run.candidates.has(id) || run.pending.has(id)) return;
+  const entry = { transport, startedAt, channelId: channel(data.channelId) };
+  if (run.submittedAt === undefined || run.submittedEpoch === undefined) {
+    run.stats.pending++;
+    if (run.stats.pendingOffsets.length < 5) run.stats.pendingOffsets.push(Math.round(performance.now() - run.stats.createdAt));
+    run.pending.set(id, entry);
+    return;
+  }
+  run.stats.requests++;
+  const earliest = run.submittedEpoch - EARLY_REQUEST_GRACE_MS;
+  if (startedAt < earliest) {
+    run.stats.early++;
+    if (run.stats.earlyOffsetsMs.length < 5) run.stats.earlyOffsetsMs.push(Math.round(startedAt - run.submittedEpoch));
+  }
+  if (run.promptChannel !== undefined) {
+    if (entry.channelId !== run.promptChannel) return;
+    admit(run, id, entry);
+    run.channelMatched = true;
+    return id;
+  }
+  if (id > run.lastNetworkId && (startedAt >= earliest || run.timing?.confirmEarlyRequest(data, run.submittedAt))) {
+    admit(run, id, entry);
+  } else if (entry.channelId !== undefined) {
+    run.pending.set(id, entry);
+  }
 }
 
 function transportError({ reason, httpStatus }: Extract<NetMessage, { phase: 'end' }>): dom.GeminiError {
@@ -96,7 +159,13 @@ export function observeReplies(
     const run = current();
     if (data?.source !== NET_SOURCE || data.endpoint !== 'process_session' || !run ||
         !Number.isSafeInteger(data.id) || data.id <= 0 || (data.transport !== 'fetch' && data.transport !== 'xhr')) return;
-    try { run.timing?.observe(data, received); } catch { /* Tracing is advisory. */ }
+    let matched: number | undefined;
+    if (!run.controller.signal.aborted && !run.inconsistency) {
+      if (data.phase === 'uplink') matched = observePrompt(run, data);
+      else if (data.phase === 'request') matched = observeRequest(run, data);
+    }
+    try { run.timing?.observe(data, received, matched); } catch { /* Tracing is advisory. */ }
+    if (data.phase === 'uplink') return;
     if (run.controller.signal.aborted) {
       // Include in-flight decoder totals in the final cancellation report,
       // without forwarding any more text or recording unrelated new requests.
@@ -113,46 +182,33 @@ export function observeReplies(
     }
     if (data.phase === 'raw' || data.phase === 'truncated') return;
     run.network.observe(data, run.submittedAt !== undefined);
-    if (data.phase === 'stats') {
-      // Only live candidates admitted by this run can confirm the click.
-      // This observation never locks the response stream or marks it complete.
-      if (data.generationStarted === true && run.submittedAt !== undefined &&
-          run.candidates.get(data.id)?.transport === data.transport) run.generationStarted = true;
-      return;
+    if (data.phase === 'request') return;
+    if (run.pending.get(data.id)?.transport === data.transport &&
+        (data.phase === 'end' || (data.phase === 'stats' && data.totals.matched > 0) ||
+         (data.phase === 'snapshot' && typeof data.text === 'string' && isReplyText(data.text)))) {
+      run.pending.delete(data.id);
     }
+    if (run.submittedAt === undefined) return;
     // A rewrite of emitted text is terminal. Later frames can only add diagnostics.
     if (run.inconsistency) {
       if (data.phase === 'snapshot') run.stats.droppedSnapshots++;
       return;
     }
-    if (run.submittedAt === undefined || run.submittedEpoch === undefined) {
-      if (data.phase === 'request') {
-        run.stats.pending++;
-        if (run.stats.pendingOffsets.length < 5) run.stats.pendingOffsets.push(Math.round(performance.now() - run.stats.createdAt));
-        if (Number.isFinite(data.startedAt)) run.pending.set(data.id, { transport: data.transport, startedAt: data.startedAt });
-      } else if (data.phase === 'end' && run.pending.get(data.id)?.transport === data.transport) {
-        run.pending.delete(data.id);
-      }
-      return;
-    }
-    if (data.phase === 'request') {
-      run.stats.requests++;
-      const earliest = run.submittedEpoch - EARLY_REQUEST_GRACE_MS;
-      if (Number.isFinite(data.startedAt) && data.startedAt < earliest) {
-        run.stats.early++;
-        if (run.stats.earlyOffsetsMs.length < 5) run.stats.earlyOffsetsMs.push(Math.round(data.startedAt - run.submittedEpoch));
-      }
-      if (!run.capture && Number.isFinite(data.startedAt) && data.startedAt >= earliest && data.id > run.lastNetworkId) {
-        run.lastNetworkId = data.id;
-        run.candidates.set(data.id, { transport: data.transport });
-        run.stats.accepted++;
-        run.failure = undefined;
-      }
-      return;
-    }
     const capture = run.candidates.get(data.id);
     if (!capture || capture.transport !== data.transport || capture.ended || (run.capture && run.capture !== capture)) {
       if (data.phase === 'snapshot') run.stats.droppedSnapshots++;
+      return;
+    }
+    if (data.phase === 'stats') {
+      // A pre-click text notification can still be queued when the button is clicked.
+      if (!run.capture && data.firstText && run.timing?.afterClickMarker(data.firstText, run.submittedAt) === false) {
+        run.candidates.delete(data.id);
+        run.stats.accepted--;
+        return;
+      }
+      if (data.generationStarted === true) run.generationStarted = true;
+      if (data.generationDone === true) capture.doneAt ??= performance.now();
+      else if (data.generationDone === false) capture.doneAt = undefined;
       return;
     }
     if (data.phase === 'snapshot' && typeof data.text === 'string') {
@@ -191,10 +247,10 @@ export function observeReplies(
         return;
       }
       if (data.httpStatus === undefined || isSuccess(data.httpStatus)) {
-        // Gemini may abort a completed stream after its ordered terminal pair.
+        // Gemini may abort after a Done text frame or the ordered terminal pair.
         // The selected capture and an explicit successful HTTP status are required.
         if (data.reason === 'load' || (data.reason === 'abort' && data.httpStatus !== undefined &&
-            data.complete === true && !data.skip && run.capture === capture)) {
+            (data.complete === true || capture.doneAt !== undefined) && !data.skip && run.capture === capture)) {
           run.loadedAt = performance.now();
           return;
         }

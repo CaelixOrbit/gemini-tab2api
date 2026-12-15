@@ -1,6 +1,6 @@
 const ENDPOINT = 'https://geminiweb-pa.clients6.google.com/v1/processSession';
 const MAX_TOKEN = 4 * 1024 * 1024;
-const MESSAGE_PATH = [2, 7, 1, 4, 4];
+const FRAME_PATH = [2, 7, 1];
 const TEXT_PATH = [5, 2, 1];
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
@@ -53,7 +53,7 @@ function skipVarint(bytes: Uint8Array, cursor: Cursor): boolean {
   return false;
 }
 
-function fields(bytes: Uint8Array, field: number): Uint8Array[] {
+function fields(bytes: Uint8Array, field: number, frame?: { done: boolean }): Uint8Array[] {
   const cursor = { offset: 0 };
   const matches: Uint8Array[] = [];
   while (cursor.offset < bytes.length) {
@@ -61,7 +61,9 @@ function fields(bytes: Uint8Array, field: number): Uint8Array[] {
     if (tag === undefined || tag < 8) return [];
     const wire = tag & 7;
     if (wire === 0) {
+      const start = cursor.offset;
       if (!skipVarint(bytes, cursor)) return [];
+      if (frame && tag === 8) frame.done = cursor.offset === start + 1 && bytes[start] === 1;
       continue;
     }
     const length = wire === 2 ? uint32(bytes, cursor) : wire === 1 ? 8 : wire === 5 ? 4 : undefined;
@@ -87,9 +89,7 @@ function decodeToken(token: string, stats: DecodeStats): Uint8Array | undefined 
   }
 }
 
-function snapshots(messages: Uint8Array[], stats: DecodeStats): string[] {
-  const leaves = TEXT_PATH.reduce((level, field) => level.flatMap((parent) => fields(parent, field)), messages);
-  if (leaves.length === 0) stats.noLeaf++;
+function snapshots(leaves: Uint8Array[], stats: DecodeStats): string[] {
   return leaves.flatMap((leaf) => {
     try {
       const text = utf8.decode(leaf);
@@ -125,6 +125,8 @@ function generationFrame(message: Uint8Array): boolean {
 }
 
 export class ProcessSessionDecoder {
+  #acknowledged = false;
+  #doneText?: string;
   #generationStarted = false;
   #tail: 'none' | 'marker' | 'complete' = 'none';
   #quoted = false;
@@ -137,6 +139,14 @@ export class ProcessSessionDecoder {
 
   get stats(): Readonly<DecodeStats> {
     return { ...this.#stats };
+  }
+
+  get acknowledged(): boolean {
+    return this.#acknowledged;
+  }
+
+  get done(): boolean {
+    return this.#doneText !== undefined;
   }
 
   get generationStarted(): boolean {
@@ -154,9 +164,27 @@ export class ProcessSessionDecoder {
     this.#tail = 'none';
     const bytes = decodeToken(token, this.#stats);
     if (!bytes) return [];
-    const messages = MESSAGE_PATH.reduce<Uint8Array[]>(
+    if (bytes.length === 2 && bytes[0] === 0x0a && bytes[1] === 0) this.#acknowledged = true;
+    const frames = FRAME_PATH.reduce<Uint8Array[]>(
       (level, field) => level.flatMap(parent => fields(parent, field)), [bytes]);
-    const texts = snapshots(messages, this.#stats);
+    const messages: Uint8Array[] = [];
+    const texts: string[] = [];
+    let hasLeaf = false;
+    for (const frame of frames) {
+      // The Done flag and valid text must belong to the same .2.7.1 frame.
+      // Later metadata, including a zero flag without text, cannot revoke it.
+      const flags = { done: false };
+      const group = fields(frame, 4, flags).flatMap(part => fields(part, 4));
+      for (const message of group) messages.push(message);
+      const leaves = TEXT_PATH.reduce((level, field) => level.flatMap(parent => fields(parent, field)), group);
+      if (leaves.length) hasLeaf = true;
+      for (const text of snapshots(leaves, this.#stats)) {
+        if (flags.done) this.#doneText = text;
+        else if (text !== this.#doneText) this.#doneText = undefined;
+        texts.push(text);
+      }
+    }
+    if (!hasLeaf) this.#stats.noLeaf++;
     if (!this.#generationStarted && !this.#stats.matched && messages.some(generationFrame)) {
       this.#generationStarted = true;
     }

@@ -18,6 +18,7 @@ type timingEvent struct {
 	Kind      string       `json:"kind"`
 	StreamID  uint64       `json:"streamId,omitempty"`
 	Transport string       `json:"transport,omitempty"`
+	Matched   bool         `json:"matched,omitempty"`
 	Main      timingClock  `json:"main"`
 	Isolated  *timingClock `json:"isolated,omitempty"`
 	Received  *timingClock `json:"received,omitempty"`
@@ -41,10 +42,14 @@ func (e timingEvent) valid() bool {
 		(e.Transport != "" && e.Transport != "xhr" && e.Transport != "fetch") {
 		return false
 	}
+	if e.Matched && (e.StreamID == 0 || (e.Kind != "post_prompt" && e.Kind != "xhr_send" && e.Kind != "fetch")) {
+		return false
+	}
 	switch e.Kind {
-	case "input_start", "input_end", "button_ready", "before_click", "click", "after_click", "xhr_open":
+	case "input_start", "input_end", "button_ready", "before_click", "click", "after_click", "xhr_open",
+		"post_init", "post_prompt", "post_close", "post_unknown":
 		return true
-	case "xhr_send", "fetch", "first_chunk", "first_text", "end":
+	case "xhr_send", "fetch", "first_chunk", "first_text", "ack", "done", "end":
 		return e.StreamID != 0
 	}
 	return false
@@ -66,8 +71,11 @@ func (p *chatProgress) updateTiming(raw json.RawMessage) {
 	})
 	if found {
 		old := &p.timing[i]
-		if old.Kind == e.Kind && old.StreamID == e.StreamID && old.Received == nil {
-			old.Received = e.Received
+		if old.Kind == e.Kind && old.StreamID == e.StreamID {
+			old.Matched = old.Matched || e.Matched
+			if old.Received == nil {
+				old.Received = e.Received
+			}
 		}
 		return
 	}
@@ -103,11 +111,14 @@ func clockDelta(a, b timingClock) float64 {
 func (p *chatProgress) timingSummary() logs.Details {
 	result := logs.Details{"truncated": p.timingTruncated}
 	var before, request, chunk, text *timingClock
-	var firstRequest, firstText uint64
+	var firstRequest, firstText, firstMatch uint64
 	for i := range p.timing {
 		event := &p.timing[i]
+		if event.Matched && firstMatch == 0 {
+			firstMatch = event.StreamID
+		}
 		switch event.Kind {
-		case "before_click", "click", "after_click":
+		case "post_init", "post_prompt", "post_close", "post_unknown", "before_click", "click", "after_click":
 			if _, seen := result[event.Kind+"_seq"]; seen {
 				continue
 			}
@@ -128,7 +139,7 @@ func (p *chatProgress) timingSummary() logs.Details {
 			}
 		}
 	}
-	id := cmp.Or(firstText, firstRequest)
+	id := cmp.Or(firstMatch, firstText, firstRequest)
 	if n := p.network.networkStats; n != nil && n.SelectedID != nil && *n.SelectedID != 0 {
 		id = *n.SelectedID
 	}
@@ -136,12 +147,27 @@ func (p *chatProgress) timingSummary() logs.Details {
 		return result
 	}
 	result["stream_id"] = id
+	result["channel_matched"] = false
+	var matchedPrompt bool
 	for i := range p.timing {
 		event := &p.timing[i]
 		if event.StreamID != id {
 			continue
 		}
+		if event.Matched {
+			result["channel_matched"] = true
+		}
 		switch event.Kind {
+		case "post_prompt":
+			// Prefer the paired prompt over an earlier unrelated POST.
+			if event.Matched && !matchedPrompt {
+				matchedPrompt = true
+				result["post_prompt_seq"] = event.Seq
+			}
+		case "ack", "done":
+			if _, seen := result[event.Kind+"_seq"]; !seen {
+				result[event.Kind+"_seq"] = event.Seq
+			}
 		case "xhr_send", "fetch":
 			if request != nil {
 				continue

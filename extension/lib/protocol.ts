@@ -9,6 +9,7 @@ export const EARLY_REQUEST_GRACE_MS = 30;
 export const isGeminiApp = (url = '') => url === GEMINI_APP || GEMINI_CONVERSATION.test(url);
 
 export type Transport = 'fetch' | 'xhr';
+export type UplinkStage = 'init' | 'prompt' | 'close' | 'unknown';
 export type EndReason = 'load' | 'abort' | 'timeout' | 'error';
 export type SkipReason = 'urlMismatch' | 'nonTextResponseType';
 export type StreamTotals = {
@@ -29,7 +30,9 @@ export type ClockSample = { origin: number; now: number; wall: number };
 export type MainStamp = { seq: number; main: ClockSample };
 export type Timing = MainStamp & {
   kind: 'input_start' | 'input_end' | 'button_ready' | 'before_click' | 'click' | 'after_click'
-    | 'xhr_open' | 'xhr_send' | 'fetch' | 'first_chunk' | 'first_text' | 'end';
+    | 'xhr_open' | 'xhr_send' | 'fetch' | 'first_chunk' | 'first_text' | 'end'
+    | 'post_init' | 'post_prompt' | 'post_close' | 'post_unknown' | 'ack' | 'done';
+  matched?: boolean;
   streamId?: number;
   transport?: Transport;
   isolated?: ClockSample;
@@ -42,11 +45,13 @@ export type NetMessage = {
   id: number;
   transport: Transport;
 } & (
-  | { phase: 'request'; startedAt: number; captureId?: string; opened?: MainStamp; sent?: MainStamp }
+  | { phase: 'request'; startedAt: number; channelId?: number; captureId?: string; opened?: MainStamp; sent?: MainStamp }
+  | { phase: 'uplink'; channelId?: number; stage: UplinkStage; sent: MainStamp }
   | { phase: 'raw'; data: string }
   | { phase: 'truncated' }
   | { phase: 'snapshot'; text: string }
-  | { phase: 'stats'; totals: StreamTotals; generationStarted?: boolean; firstChunk?: MainStamp; firstText?: MainStamp }
+  | { phase: 'stats'; totals: StreamTotals; generationStarted?: boolean; generationDone?: boolean;
+      firstChunk?: MainStamp; firstText?: MainStamp; ack?: MainStamp; done?: MainStamp }
   | { phase: 'end'; ended?: MainStamp; complete?: boolean; reason: EndReason; httpStatus?: number; skip?: SkipReason; totals: StreamTotals }
 );
 

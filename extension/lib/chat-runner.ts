@@ -47,7 +47,7 @@ async function waitForReply(
     if (!confirmed) {
       // A candidate XHR can abort empty with the original draft still present.
       // Never retry the click: a delayed submission could otherwise post twice.
-      const started = run.capture || generating || run.generationStarted;
+      const started = run.capture || generating || run.generationStarted || run.channelMatched;
       if (!started && draftCleared()) clearedSince ??= now;
       else clearedSince = undefined;
       if (started || (clearedSince !== undefined && now - clearedSince >= 300)) {
@@ -83,7 +83,9 @@ async function waitForReply(
     } else {
       idleSince = undefined;
     }
-    const completionAt = run.stats.sawStop ? idleSince : run.loadedAt;
+    // After end, only the transport's own success/abort checks can supply loadedAt.
+    const doneAt = run.capture?.ended ? undefined : run.capture?.doneAt;
+    const completionAt = run.stats.sawStop ? idleSince : (run.loadedAt ?? doneAt);
     if (idleSince !== undefined && run.snapshotAt !== undefined && completionAt !== undefined &&
         now - Math.max(idleSince, run.snapshotAt, completionAt) >= IDLE_STABILITY) return;
     await delay(100, signal);

@@ -67,6 +67,13 @@ export interface NetworkTiming {
   after_click_seq?: number;
   stream_id?: number;
   request_seq?: number;
+  post_init_seq?: number;
+  post_prompt_seq?: number;
+  post_close_seq?: number;
+  post_unknown_seq?: number;
+  channel_matched?: boolean;
+  ack_seq?: number;
+  done_seq?: number;
   main_offset_ms?: number;
   clock_gap_ms?: number;
   delivery_ms?: number;

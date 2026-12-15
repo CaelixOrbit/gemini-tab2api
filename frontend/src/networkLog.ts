@@ -30,7 +30,7 @@ function diagnosticNote(n: NetworkStats, entry: LogEntry) {
   if (entry.event === "gateway.chat_dispatched") return "正在采集，以下为最近一次上报的统计。";
   if (entry.details.outcome === "success") return "";
   if (!n.requests) return "未观察到网络请求。请检查提交状态和网络监听。";
-  if (!n.accepted) return "没有请求进入候选流。请检查请求开始时间与点击发送的偏移。";
+  if (!n.accepted) return "没有请求进入候选流。请核对点击顺序、请求偏移与正文 POST 的通道匹配情况。";
   if (!n.bytes) return "未记录响应数据。请检查 HTTP 状态和传输结束原因。";
   if (!n.matched) return "已收到响应数据，尚未解码出正文。请检查传输是否完整及字段匹配情况。";
   if (!n.texts) return "已解码出文本，但未得到有效快照。请检查请求关联和文本过滤。";
@@ -50,11 +50,19 @@ const signedMs = new Intl.NumberFormat("zh-CN", { useGrouping: false, maximumFra
 
 function timingRows(t: NetworkTiming, offsets?: number[]): Row[] {
   const rows: Row[] = [];
+  const hasChannel = t.channel_matched !== undefined || t.post_init_seq !== undefined ||
+    t.post_prompt_seq !== undefined || t.post_close_seq !== undefined || t.post_unknown_seq !== undefined;
   const events = [
     { key: "before_click_seq", name: "点击前", seq: t.before_click_seq },
     { key: "click_seq", name: "点击事件", seq: t.click_seq },
     { key: "after_click_seq", name: "点击后", seq: t.after_click_seq },
-    { key: "request_seq", name: "请求", seq: t.request_seq },
+    { key: "request_seq", name: "GET", seq: t.request_seq },
+    { key: "post_init_seq", name: "POST 初始化", seq: t.post_init_seq },
+    { key: "post_prompt_seq", name: "POST 正文", seq: t.post_prompt_seq },
+    { key: "post_close_seq", name: "POST 收尾", seq: t.post_close_seq },
+    { key: "post_unknown_seq", name: "POST 未分类", seq: t.post_unknown_seq },
+    { key: "ack_seq", name: "ACK", seq: t.ack_seq },
+    { key: "done_seq", name: "Done", seq: t.done_seq },
   ].flatMap(({ key, name, seq }) => typeof seq === "number" ? [{ key, name, seq }] : [])
     .sort((a, b) => a.seq - b.seq);
   if (events.length) {
@@ -64,6 +72,21 @@ function timingRows(t: NetworkTiming, offsets?: number[]): Row[] {
     });
   }
   if (t.stream_id !== undefined) rows.push({ key: "stream_id", label: "观测流 ID", value: String(t.stream_id) });
+  if (t.channel_matched !== undefined) {
+    rows.push({ key: "channel_matched", label: "正文通道匹配", value: t.channel_matched ? "已匹配" : "未观察到匹配" });
+    rows.push({
+      key: "ack_seq done_seq", label: "观测流响应帧", wide: true,
+      value: "ACK " + (t.ack_seq ? "已收到" : "未观察到") + " · Done " + (t.done_seq ? "已收到" : "未观察到"),
+    });
+  }
+  if (hasChannel) {
+    const missing = [
+      !t.post_init_seq && "初始化",
+      !t.post_prompt_seq && "正文",
+      !t.post_close_seq && "收尾",
+    ].filter(Boolean);
+    if (missing.length) rows.push({ key: "missing_post", label: "未观察到的 POST", value: missing.join("、"), wide: true });
+  }
   function milliseconds(key: keyof NetworkTiming, label: string) {
     const ms = t[key];
     if (typeof ms !== "number") return;
@@ -79,8 +102,9 @@ function timingRows(t: NetworkTiming, offsets?: number[]): Row[] {
       [t.main_offset_ms, t.clock_gap_ms, t.delivery_ms].some(ms => ms !== undefined && ms < 0);
     rows.push({
       key: "timing", label: "计时说明", wide: true,
-      value: "MAIN 在网页内测量请求相对点击前标记的偏移。同步采样差和消息到达差跨越网页与扩展，含调用或传递耗时。" +
-        (negative ? "负值不能单独证明时钟异常，请结合 MAIN 序号判断先后。" : ""),
+      value: "MAIN 请求偏移以网页点击前标记为基准。同步采样差和到达差含跨环境传递开销。" +
+        (negative ? "GET 可能预先建立，负偏移不能单独证明时钟异常。" : "") +
+        (t.ack_seq ? "ACK 仅表示确认帧，不代表已生成正文。" : ""),
     });
   }
   if (t.truncated) rows.push({ key: "truncated", label: "时序记录", value: "已截断" });

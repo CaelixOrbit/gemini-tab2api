@@ -101,6 +101,7 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
    - 定位 `.ql-editor[contenteditable]` 所属输入区的上传组件与隐藏 `<input type="file">`（若分离为媒体与文档双控件，则按 MIME 自动分流）。
    - 通过 `DataTransfer` 挂载 `File` 列表并触发 `input` 与 `change` 事件，轮询核验预览卡片数量、文件名及缩略图就绪且无 loading 指示器（超时 `60 s`）。
 4. **文本注入与提交**：
+   - 如果上一轮在同一页面、同一会话 URL 上刚成功结束，且其选中的响应流还未关闭，续聊写入前先等该流结束，最迟等到上一轮成功后的 2.5 秒。重检页面和任务归属后再继续。
    - 确认输入框无残留草稿后写入文本，定位唯一可用发送按钮并触发点击。进入 `confirm_submit` 阶段，若 12 秒内未确认提交，返回 `503 gemini_submit_unconfirmed`，不自动重发。
 
 ### 3.2 MAIN Hook 响应旁读与流解析
@@ -109,6 +110,8 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 
 - **主路径（MVP 必选）：`processSession`（Protobuf over Base64 流）**
   - 匹配条件：`origin + pathname === "https://geminiweb-pa.clients6.google.com/v1/processSession"` 的 2xx `GET` 响应。
+  - 同一接口允许预先建立 GET 响应流。MAIN 用 POST 表单的 `ofs` 区分初始化（`0`）、发送正文（`1`）和收尾（`2`），无法识别时标为未知。`ofs = 0` 且 `count >= 2` 的合并批次包含正文，按正文 POST 处理。
+  - MAIN 在内存中按 `SID` 与 `gsessionid` 的组合分配页面内局部通道编号，传给 ISOLATED 用于配对。网关只接收匹配结果、GET 流序号等时序信息，不接收局部通道编号。原始通道标识和 POST 正文均不离开 MAIN。
   - 解析规则：增量扫描双引号字符串（单串上限 `4 MiB`），反转义并 `atob` 解码为二进制后，沿 Protobuf wire 路径 `2 → 7 → 1 → 4 → 4 → 5 → 2 → 1` 提取 `length-delimited` 字节流并以严格 UTF-8 解码为累计正文快照（该路径仅含正文，不含思考过程）。
 - **预留兼容扩展位：`StreamGenerate`（长度分帧 JSON 流，首版暂不实现）**
   - 扩展内部消息保留 `endpoint` 枚举字段以便后续扩展。若未来需兼容未切流账号，可按需挂载 `hostname === "gemini.google.com"` 且路径匹配 `/StreamGenerate/i` 的解析器（剥离 `)]}'` 前缀与 `^(\d+)\r?\n` 长度帧，从 `wrb.fr` 提取正文及思考字段）。
@@ -124,11 +127,17 @@ OpenAI 客户端 ── 本机 HTTP / SSE ── Go Gateway（Wails 进程内）
 
 ### 3.4 完成判定条件
 
+点击后观察到正文 POST，且它与同一通道中的活跃 GET 配对成功，即可确认提交。随后只允许该通道的 GET 作为候选，仍需获得有效正文才能锁定回复流。配对本身不产生正文。初始化、收尾或未知 POST 均不足以确认提交。
+
+顶层仅有一个空字段 `.1` 的帧记为 ACK。它只表示观察到确认帧，不能据此确认提交、判断生成已开始、认定收到正文或结束等待。
+
 提交后，若当前仍有效的候选流在同一条 `.2.7.1.4.4` 消息中同时带有 `.2.1`、`.2.2`、`.5.1` 的会话、回复及候选标识（分别以 `c_`、`r_`、`rc_` 开头，后接 16 位小写十六进制），且对应的 `.5.2.1` 正文字段长度为零，也可确认生成已开始。扩展内部仅传递布尔标记，不上报标识值。该证据只用来确认提交，不选定回复流、不产生正文、不作为完成信号。单独的空正文或仅观察到请求开始均不满足条件。
 
 若消息已确认发送，所有候选响应流都在取得有效正文前中断，且页面连续空闲 5 秒、期间没有新候选流，扩展会提前结束等待，返回 `504 gemini_reply_unavailable`，日志原因记为 `empty_stream_interrupted`。这项判断不改变其他超时设置，也不会自动重发。
 
-仅信任原始网络流作为正文来源，不抓取网页渲染后的 DOM 文本。已选中的 `processSession` 流取得有效正文后，若传输正常 `load`、曾观察到停止按钮，或满足以下完整末帧条件，仍需等待页面回到 `idle` 且正文稳定 `120 ms`，才执行 `flush` 并结束本轮生成。若超时仍未捕获到有效网络输出，直接报错（`gemini_reply_timeout` / `gemini_reply_unavailable`）。
+仅信任原始网络流作为正文来源，不抓取网页渲染后的 DOM 文本。已选中的 `processSession` 流取得有效正文后，若传输正常 `load`、曾观察到停止按钮、检测到有效 Done，或满足以下完整末帧条件，仍需等待页面回到 `idle` 且正文稳定 `120 ms`，才执行 `flush` 并结束本轮生成。若超时仍未捕获到有效网络输出，直接报错（`gemini_reply_timeout` / `gemini_reply_unavailable`）。
+
+有效 Done 要求已选流的同一候选中同时存在有效正文与 `.2.7.1.1 = 1`。单独的元数据帧保留此前的 Done 状态。若后续新正文没有该标记，则此前的 Done 失效。明确的传输错误仍作为失败处理，其他流的 Done 不参与当前回复完成判断。
 
 完整末帧条件要求已选流在非空正文后出现长度为零的 Protobuf 字段 `.2.7.1.4.4.52`，下一帧仅包含长度为零的顶层字段 `.4`，且该流以明确的 HTTP 2xx 和 `abort` 结束。后续正文、其他帧或未解析完的字符串会使该证据失效。单独的中断、空帧或其他流的末帧均不能证明回复完成。
 
@@ -252,10 +261,14 @@ PRAGMA busy_timeout = 5000;
 - **网络诊断**：`ext:network_stats` 在请求派发后上报累计快照，网关按连接和请求 ID 匹配，以最近一次有效快照替换旧值。统计不延长超时，不转发给客户端，也不改变取消和回复处理。
   - 请求与解析计数为 `requests`（本次执行期间观察到的不同 processSession 请求总数，包含提交前的请求）、`fetch_requests`、`xhr_requests`、`chunks`、`bytes`、`tokens`、`too_long`、`bad_base64`、`no_leaf`、`bad_utf8`、`empty_text`、`filtered_control`、`matched`。
   - 采集和输出计数为 `early`、`accepted`、`snapshots`、`dropped_snapshots`、`rejected_texts`、`texts`、`deltas` 和 `output_bytes`。已有点击时间时，`early` 统计请求开始时间早于点击超过 30 毫秒的次数，恰好提前 30 毫秒仍在容差内。尚无点击时间时，已观察到的请求均计入 `early`。`snapshots` 是通过候选流判定的快照数，包含 `rejected_texts`，其中有效文本计入 `texts`。提交前或非候选流的快照计入 `dropped_snapshots`。另有布尔值 `saw_stop`、可选数字 `selected_id` 和 `first_text_ms`（从点击到首段文本的毫秒数）。
+  - 保留原有 30 毫秒容差。对早于容差窗口的 GET，扩展按以下两种本地证据补收候选流，不依赖诊断上报。原始偏移和 `early` 计数保留，因此同一请求可能同时计入 `early` 和 `accepted`。
+    - **同页时序**：`xhr_send` 或 `fetch` 与 `before_click` 的 `origin` 必须相同，请求的 `seq` 必须更大、`now` 不得更早，且其 `origin + now` 必须与该请求的 `startedAt` 完全一致。仅凭这类时序补收不确认提交，也不选定回复流。
+    - **同通道配对**：提前建立的 GET 仍处于活跃状态，且与点击后的正文 POST 匹配时，补收该流并确认提交，候选范围限定到该通道。最终仍依有效正文选流。
   - `rewrites` 记录累计改写次数。`last_rewrite_start` 和 `last_rewrite_length` 为可选非负整数，分别表示最近一次改写在上一份快照中的起点与被替换长度，按 UTF-16 代码单元计算。`emitted_rewrite` 表示是否改写了已发出的前缀。不记录正文片段。
   - `offsets_ms` 记录前五个请求开始时间相对于扩展点击标记的跨环境偏移，四舍五入到毫秒。容差判断使用原始值。数组 `ends` 最多记录五项，每项包括数字 `id`、`bytes`、`matched`、可选状态码 `status`、传输方式 `transport`（`fetch` 或 `xhr`）、结束原因 `reason`（`load`、`abort`、`error`、`timeout`）和可选跳过原因 `skip`（`urlMismatch` 或 `nonTextResponseType`）。不保留自定义字段、请求地址、正文或异常文本。
 - **发送时序**：`ext:timing` 仅用于诊断。每次请求按网页主环境（MAIN）的事件序号 `seq` 升序排列，最多记录 128 个事件。事件顺序按采样时刻判断，不能用消息到达网关的顺序代替。
-  - `timing` 包含 `seq`、`kind`、`main`，可选 `streamId`、`transport`（`xhr` 或 `fetch`）、`isolated`、`received`。事件类型为 `input_start`、`input_end`、`button_ready`、`before_click`、`click`、`after_click`、`xhr_open`、`xhr_send`、`fetch`、`first_chunk`、`first_text`、`end`。
+  - `timing` 包含 `seq`、`kind`、`main`，可选 `streamId`、`transport`（`xhr` 或 `fetch`）、`matched`、`isolated`、`received`。事件类型为 `input_start`、`input_end`、`button_ready`、`before_click`、`click`、`after_click`、`xhr_open`、`xhr_send`、`fetch`、`post_init`、`post_prompt`、`post_close`、`post_unknown`、`first_chunk`、`first_text`、`ack`、`done`、`end`。
+  - 匹配成功时，在后到的 `post_prompt` 或 `xhr_send` / `fetch` 事件上标注 `matched: true` 和对应的 GET `streamId`。普通 POST 阶段无需 `streamId`。`ack`、`done` 必须携带所属 GET 的 `streamId`。
   - `main` 为网页采样，`isolated` 为扩展隔离环境（ISOLATED）发起同步标记时的采样，`received` 为扩展异步收到请求通知时的采样。每份采样的 `origin`、`now`、`wall` 分别取自 `performance.timeOrigin`、`performance.now()` 和 `Date.now()`。跨环境比较使用 `origin + now`，单位为毫秒。
 - **终态唯一性**：`ext:chat_ready`、`ext:chat_progress`、`ext:network_stats`、`ext:timing` 和 `ext:capture` 均为非终态。准备失败可以直接返回 `ext:stream_error` 或 `ext:request_cancelled`；流式增量最终以 `ext:stream_done`、`ext:stream_error` 或 `ext:request_cancelled` 之一收尾。续聊成功必须报告与准备时相同的精确 URL。
 - **网页额度**：扩展只观察可见的输入卡片额度条，以 `quota: { reached: boolean, resetAt?: number }` 上报，不传页面文案。`resetAt` 是可确认的本地重置时刻（Unix 毫秒）。正常回复仍按原终态成功完成并保存检查点；观察到额满时可在终态同帧携带 `quota`，网关先记录后结束本轮，不取消在途回复。切离页面、普通加载、断连或重置时刻已过均不解封；仅在受管浏览器中的可用输入区确认额度条消失并上报 `access: "ready"` 和 `quota.reached: false` 时恢复。`gw:prepare_chat` 到达时，后台在导航或刷新前向当前内容脚本实时查询一次额度；目标页已是当前页时不刷新，导航后在确认页面就绪后再等约 2 秒复查一次（上一轮结束 5 秒内的请求同样复查）；查到额满就直接返回 `429 rate_limit_exceeded`，不进入派发。
@@ -344,12 +357,13 @@ PRAGMA busy_timeout = 5000;
 - 用网关生成的 `request_id` 关联排队、扩展任务和 `gateway.chat_end`；客户端自动重试会有新的 ID。终态记录路由结果、阶段、耗时和 `outcome`。错误写出前记录 `error_code`；`status` 表示逻辑 API 状态，`sse_started=true` 时 HTTP 状态可能已是 200，不能据此判定成功。`checkpoint` 区分 `not_attempted`（未进入保存或无回调）、`saved`、`skipped_no_url`（缺少精确 URL）和 `failed`。
 - `RecentLogs()` 在 `gateway.chat_dispatched` 的详情中显示进行中的页面进度，不为每个阶段写入新行。`gateway.chat_end` 保留最后上报的 `last_stage`、`visibility` 和 `focused`。`first_progress_ms` 是从开始派发到收到第一帧进度的时间。`stage_<阶段>_ms` 从网关收到对应进度帧开始计时，到下个阶段或请求结束为止，同一阶段多次出现则累计。耗时包含消息传输及调度影响，最后上报的阶段不一定是失败原因。若未收到有效进度帧，这些字段省略。
 - 已派发请求的 `details.network` 随运行进度更新，请求结束或取消时随 `gateway.chat_end` 保留最后快照，不单独写日志行。网关独立统计收到的非空文本增量数 `gateway_deltas` 和 UTF-8 字节数 `gateway_bytes`，可与扩展的 `deltas` 和 `output_bytes` 对照。未收到有效网络快照时只显示两项网关计数。
-- `details.timing` 是发送时序摘要。优先展示选中的流，其次为首个有正文的流，最后为首个发起的流。缺失字段省略，`truncated` 表示时序记录被截断。
+- `details.timing` 是发送时序摘要。依次优先展示已选流、首个通道匹配的流、首个有正文的流、首个发起的 GET。缺失字段省略，`truncated` 表示时序记录被截断。
   - `stream_id` 是观测流 ID。`before_click_seq`、`click_seq`、`after_click_seq`、`request_seq` 分别为 MAIN 中点击前标记、点击事件、点击后标记及请求的序号。`main_offset_ms` 为 MAIN 内请求与点击前标记的 `now` 之差。`first_chunk_ms` 和 `first_text_ms` 分别从该流请求开始算到首个响应块和首次解码正文。
+  - `post_init_seq`、`post_prompt_seq`、`post_close_seq`、`post_unknown_seq` 分别表示本轮首次观察到的各类 POST 序号。其中正文 POST 优先取明确标注与观测流匹配的事件。`channel_matched` 表示是否观察到当前流与正文 POST 匹配。`ack_seq` 和 `done_seq` 只记录当前流首次出现对应帧的序号，已观察到 Done 不代表最终一定成功。
   - `clock_gap_ms` 是点击前标记的 MAIN 时间减去 ISOLATED 发起时间，包含同步调用开销。`delivery_ms` 是 ISOLATED 收到请求通知的时间减去 MAIN 请求时间，包含跨环境时差及消息传递耗时。
-  - 若 `offsets_ms` 出现负值，先核对是否为同一条流，再比较 MAIN 序号和 `main_offset_ms`。若 `request_seq` 小于 `before_click_seq`，说明网页在点击前标记之前就已观察到请求。跨环境偏移为负不能单独证明时钟异常。
+  - 若 `offsets_ms` 出现负值，先核对是否为同一条流，再比较 MAIN 序号和 `main_offset_ms`。若 `request_seq` 小于 `before_click_seq`，说明点击前已观察到 GET。再检查是否有点击后的正文 POST 及同通道匹配证据。跨环境偏移为负不能单独证明时钟异常。
 - 网页已有回复而客户端未收到时，先确认是否存在扩展快照，再按以下顺序查看同一请求的详情。
-  1. 若 `requests` 为零，检查页面网络监听是否生效。若有请求但 `accepted` 为零，对照 `early` 与 `offsets_ms` 检查点击时序。
+  1. 若 `requests` 为零，检查页面网络监听是否生效。若有请求但 `accepted` 为零，对照 `early`、`offsets_ms` 和 MAIN 事件序号检查点击时序及正文 POST 匹配。
   2. 查看 `ends` 的状态码、结束和跳过原因。有字节但 `matched` 为零时，结合 `tokens` 及各项解码失败计数，排查流格式或正文路径变化。
   3. 有匹配但 `snapshots` 为零时，对照 `selected_id` 和 `dropped_snapshots` 检查流归属。若有快照但 `texts` 为零，查看 `rejected_texts`。
   4. 若存在有效文本，对照扩展输出与网关接收的增量数和字节数。若一致，再检查网关终态、`sse_started` 和客户端读取。取消或中断时最后一次快照可能早于最后一个增量，单次差异不能直接证明丢包。
