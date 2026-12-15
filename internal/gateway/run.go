@@ -17,6 +17,7 @@ type chatRun struct {
 	discard   chan struct{}
 	result    extensionMessage
 	progress  *chatProgress
+	capture   *failureCapture
 }
 
 func (e *extension) beginLocked(requestID string) *chatRun {
@@ -141,4 +142,18 @@ func (s *Server) abortAndRelease(ext *extension, run *chatRun) {
 		return
 	}
 	s.opts.Logger.Record(logs.Info, "gateway.chat_abort_settled", message, details)
+}
+
+// Called with a private copy of the diagnostic. Free the concurrency slot and
+// conversation lock before potentially writing files.
+func (s *Server) finishClientCancel(ext *extension, run *chatRun, d chatDiagnostic) {
+	defer d.capture.release()
+	s.abortAndRelease(ext, run)
+	s.mu.Lock()
+	blocked := s.active != ext || ext.access == "restricted" || ext.access == "login_required" || s.quota != nil
+	s.mu.Unlock()
+	if blocked || !run.progress.canCaptureCancellation() || (run.finished() && (run.result.Type != "ext:request_cancelled" || excludedStatus(run.result.HTTPStatus))) {
+		d.capture = nil
+	}
+	d.end("cancelled", "client_cancelled", nil)
 }

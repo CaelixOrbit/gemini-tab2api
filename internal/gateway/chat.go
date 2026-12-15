@@ -23,9 +23,24 @@ func (s *Server) runChat(ctx context.Context, w http.ResponseWriter, req *chatRe
 	}
 	diagnostic.connectionID = ext.id
 	abort := false
+	var capture *failureCapture
 	defer func() {
 		if abort {
 			close(run.discard)
+		}
+		// A cancelled client must return immediately, but the extension can still
+		// report final counters while stopping this tab. Transfer ownership of
+		// both the buffers and the single chat_end event to the cancellation task.
+		if diagnostic.capture != nil && !diagnostic.ended && ctx.Err() == context.Canceled {
+			diagnostic.ended = true
+			go s.finishClientCancel(ext, run, *diagnostic)
+			return
+		}
+		diagnostic.progress.stop()
+		if capture != nil {
+			capture.release()
+		}
+		if abort {
 			go s.abortAndRelease(ext, run)
 		} else {
 			s.release(ext, run)
@@ -81,8 +96,10 @@ func (s *Server) runChat(ctx context.Context, w http.ResponseWriter, req *chatRe
 		diagnostic.reject(w, fault)
 		return
 	}
+	capture = s.newCapture(ctx)
 	payload, _ := json.Marshal(chatTask{
-		Type: "gw:chat_request", RequestID: run.id, Model: model, ReasoningEffort: effort, Stream: req.Stream,
+		CaptureFailures: capture != nil,
+		Type:            "gw:chat_request", RequestID: run.id, Model: model, ReasoningEffort: effort, Stream: req.Stream,
 		Prompt: prepared.text, Attachments: prepared.attachments, ConversationURL: confirmedURL,
 	})
 	if len(payload) > maxChatBytes {
@@ -125,9 +142,9 @@ func (s *Server) runChat(ctx context.Context, w http.ResponseWriter, req *chatRe
 		return
 	}
 	run.progress = progress
+	run.capture = capture
 	s.mu.Unlock()
 	diagnostic.progress = progress
-	defer progress.stop()
 	writeCtx, cancel := context.WithTimeout(ext.ctx, wsWriteTimeout)
 	err := ext.conn.Write(writeCtx, websocket.MessageText, payload)
 	cancel()
@@ -136,6 +153,7 @@ func (s *Server) runChat(ctx context.Context, w http.ResponseWriter, req *chatRe
 		diagnostic.reject(w, extensionDisconnected.withDiagnostic("chat_write_failed"))
 		return
 	}
+	diagnostic.capture = capture
 	s.opts.Logger.Record(logs.Info, "gateway.chat_dispatched", "请求已发送给浏览器扩展", logs.Details{
 		"request_id": run.id, "connection_id": ext.id, "route": diagnostic.route, "history_messages": history.messageCount,
 		"prompt_chars": prepared.logicalChars, "attachments": len(prepared.attachments), "dispatch_ms": time.Since(dispatchStart).Milliseconds(),
@@ -158,6 +176,9 @@ func (s *Server) runChat(ctx context.Context, w http.ResponseWriter, req *chatRe
 	}
 	diagnostic.phase, diagnostic.reply = "reply", reply
 	fault, abort = s.relayChat(ctx, ext, run, reply)
+	if diagnostic.capture != nil && ctx.Err() == context.Canceled {
+		return
+	}
 	if fault != nil {
 		if !fault.external && (fault.Code == "invalid_tool_call" || fault.Code == "tool_call_required") {
 			diagnostic.phase = "tool_parse"

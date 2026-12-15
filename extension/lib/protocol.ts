@@ -1,4 +1,5 @@
 export const NET_SOURCE = '__GEMINI_TAB2API_NET__';
+export const CAPTURE_CONTROL = '__GEMINI_TAB2API_CAPTURE__';
 export const TAB_PORT = 'gemini-tab2api-tab';
 export const GEMINI_PREFIX = 'https://gemini.google.com/';
 export const GEMINI_APP = `${GEMINI_PREFIX}app`;
@@ -30,7 +31,9 @@ export type NetMessage = {
   id: number;
   transport: Transport;
 } & (
-  | { phase: 'request'; startedAt: number }
+  | { phase: 'request'; startedAt: number; captureId?: string }
+  | { phase: 'raw'; data: string }
+  | { phase: 'truncated' }
   | { phase: 'snapshot'; text: string }
   | { phase: 'stats'; totals: StreamTotals }
   | { phase: 'end'; reason: EndReason; httpStatus?: number; skip?: SkipReason; totals: StreamTotals }
@@ -44,6 +47,7 @@ export type RunChat = {
   model: string;
   reasoningEffort: string;
   stream?: boolean;
+  captureFailures?: boolean;
   prompt: string;
   attachments?: Attachment[];
   conversationUrl: string;
@@ -81,7 +85,11 @@ export function quotaStreamError(requestId: string, quota: QuotaStatus): StreamE
 export type ChatStage = 'page_ready' | 'editor' | 'model' | 'effort' | 'attachments' | 'input'
   | 'send_button' | 'click' | 'wait_response' | 'receiving';
 
-export type TabEvent = Terminal
+export type CaptureFrame = {
+  type: 'ext:capture'; requestId: string; streamId: number; transport: Transport;
+  kind: 'raw' | 'text' | 'truncated'; data: string;
+};
+export type TabEvent = Terminal | CaptureFrame
   | { type: 'ext:network_stats'; requestId: string; network: NetworkStats }
   | { type: 'ext:chat_progress'; requestId: string; stage: ChatStage; visibility: DocumentVisibilityState; focused: boolean }
   | { type: 'ext:stream_delta'; requestId: string; channel: 'text'; delta: string };

@@ -2,6 +2,8 @@ package desktop
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/CaelixOrbit/gemini-tab2api/internal/storage"
@@ -10,6 +12,7 @@ import (
 // Configure runs before the desktop window is created.
 func (s *Session) Configure(path string, cfg storage.Config) {
 	s.configPath, s.config = path, cfg
+	s.status.CaptureFailures = cfg.CaptureFailures
 	s.status.SilentStart = s.status.TraySupported && cfg.SilentStart
 	s.status.CloseToTray = s.status.TraySupported && cfg.CloseToTray
 }
@@ -48,6 +51,39 @@ func (s *Service) saveWindowSettings(change func(*storage.Config)) error {
 	session.config = cfg
 	session.status.SilentStart = cfg.SilentStart
 	session.status.CloseToTray = cfg.CloseToTray
+	return nil
+}
+
+func (s *Service) SetCaptureFailures(enabled bool) error {
+	session := s.session
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	cfg := session.config
+	cfg.CaptureFailures = enabled
+	if session.configPath == "" || cfg.APIKey == "" || cfg.Save(session.configPath) != nil {
+		return errors.New("无法保存异常响应留存设置")
+	}
+	session.config = cfg
+	session.status.CaptureFailures = enabled
+	if session.server != nil {
+		session.server.SetCaptureFailures(enabled)
+	}
+	return nil
+}
+
+// The config path is fixed by Configure before the window and gateway start.
+func (s *Session) CaptureDir() string {
+	if s.configPath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(s.configPath), "captures")
+}
+
+func (s *Service) OpenCaptureDir() error {
+	dir := s.session.CaptureDir()
+	if dir == "" || os.MkdirAll(dir, 0700) != nil || s.openDir(dir) != nil {
+		return errors.New("无法打开异常响应目录")
+	}
 	return nil
 }
 

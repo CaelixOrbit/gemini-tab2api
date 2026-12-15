@@ -13,6 +13,7 @@ import (
 )
 
 type Config struct {
+	CaptureFailures  bool   `json:"capture_failures"`
 	SilentStart      bool   `json:"silent_start"`
 	CloseToTray      bool   `json:"close_to_tray"`
 	Port             int    `json:"port"`
@@ -31,6 +32,7 @@ type Config struct {
 
 func LoadOrCreateConfig(e env.Env) (Config, error) {
 	cfg := Config{
+		CaptureFailures:  e.Mode == env.ModeDev,
 		CloseToTray:      true,
 		Port:             e.DefaultPort,
 		BrowserMode:      "hidden",

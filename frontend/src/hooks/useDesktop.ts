@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { copyTargets, desktop, serviceMessage } from "../services/desktop";
-import type { CopyTarget, DesktopStatus } from "../types";
+import type { Actions, CopyTarget, DesktopStatus } from "../types";
 
 const initialStatus: DesktopStatus = {
   state: "starting",
@@ -16,6 +16,7 @@ const initialStatus: DesktopStatus = {
   browserWindowControls: false,
   autoStart: false,
   silentStart: false,
+  captureFailures: false,
   traySupported: false,
   closeToTray: false,
   extensionPath: "",
@@ -102,15 +103,18 @@ export function useDesktop() {
     }
   }
 
-  async function setPreference(name: "autoStart" | "silentStart" | "closeToTray", value: boolean) {
-    const label = { autoStart: "开机自启", silentStart: "静默启动", closeToTray: "窗口关闭行为" }[name];
+  async function setPreference(name: Parameters<Actions["setPreference"]>[0], value: boolean) {
+    const label = { autoStart: "开机自启", silentStart: "静默启动", closeToTray: "窗口关闭行为", captureFailures: "异常响应留存" }[name];
     if (await perform(() => desktop[name](value), "无法保存" + label + "设置。", true)) {
       statusRevision.current += 1;
       setStatus(current => ({ ...current, [name]: value }));
     }
   }
 
-  const actions = { busy, unavailable: statusUnavailable, copied, copy, setBrowserVisible, installChromium, setPreference };
+  const actions: Actions = {
+    busy, unavailable: statusUnavailable, copied, copy, setBrowserVisible, installChromium, setPreference,
+    openCaptureDir: () => perform(desktop.openCaptureDir, "无法打开异常响应目录。"),
+  };
   return {
     status, actions, failure,
     quit: () => perform(desktop.quit, "无法退出程序。"),

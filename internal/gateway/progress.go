@@ -17,6 +17,7 @@ var stageNames = map[string]string{
 // Shared by the WebSocket reader, HTTP handler and desktop log reader.
 // Never call the server or journal while holding this lock.
 type chatProgress struct {
+	skipCancelCapture          bool
 	network                    networkDetails
 	mu                         sync.Mutex
 	dispatched, since, stopped time.Time
@@ -41,6 +42,9 @@ func (p *chatProgress) update(msg extensionMessage) {
 		p.elapsed = make(map[string]time.Duration)
 	} else {
 		p.elapsed[p.stage] += now.Sub(p.since)
+	}
+	if msg.Stage == "receiving" {
+		p.skipCancelCapture = true
 	}
 	p.stage, p.since = msg.Stage, now
 	p.visibility, p.focused = msg.Visibility, *msg.Focused
@@ -78,4 +82,11 @@ func (p *chatProgress) snapshot() logs.Details {
 	}
 	details["stage_"+p.stage+"_ms"] = (p.elapsed[p.stage] + until.Sub(p.since)).Milliseconds()
 	return details
+}
+
+func (p *chatProgress) canCaptureCancellation() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.stage == "wait_response" && !p.skipCancelCapture && p.network.networkStats != nil &&
+		p.network.Bytes != 0 && p.network.GatewayDeltas == 0 && p.network.GatewayBytes == 0
 }

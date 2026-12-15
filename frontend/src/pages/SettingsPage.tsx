@@ -1,5 +1,6 @@
 import { APIKeyField } from "../components/APIKeyField";
 import { Card, CopyButton, Readout } from "../components/Controls";
+import { Icon } from "../components/DesktopIcons";
 import { UpdateCard } from "../components/UpdateCard";
 import type { UpdateState } from "../hooks/useUpdate";
 import type { Actions, DesktopStatus } from "../types";
@@ -58,6 +59,22 @@ export function SettingsPage({ status, actions, update }: Props) {
         </div>
       </Card>
       <StartupSettings status={status} actions={actions} />
+      <Card title="异常诊断" right={
+        <button type="button" className="button" disabled={!status.mode || actions.busy || actions.unavailable}
+          onClick={actions.openCaptureDir}>
+          <Icon name="folder" size={14} />打开留存目录
+        </button>
+      }>
+        <div className="setting-row">
+          <div>
+            <h3>异常响应留存</h3>
+            <p id="capture-note">发送、接收或解析异常时保存响应。主动取消时，仅在已确认发送、已缓存原始响应且从未解码出正文时保存。若正文已解码但被丢弃，取消时不保存。样本可能包含对话和代码，以明文保存在本机，请妥善保管。关闭后不会删除已有样本。</p>
+          </div>
+          <button type="button" role="switch" className="setting-switch" aria-label="异常响应留存"
+            aria-describedby="capture-note" disabled={!status.mode || actions.busy || actions.unavailable}
+            aria-checked={status.captureFailures} onClick={() => actions.setPreference("captureFailures", !status.captureFailures)} />
+        </div>
+      </Card>
       <UpdateCard update={update} />
     </>
   );

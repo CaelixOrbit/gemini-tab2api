@@ -86,6 +86,8 @@ func run(ctx context.Context, e env.Env, cfg storage.Config, session *desktop.Se
 	phase = "gateway"
 	server := gateway.New(gateway.Options{
 		Logger:          journal,
+		CaptureDir:      session.CaptureDir(),
+		CaptureFailures: cfg.CaptureFailures,
 		DB:              db,
 		Env:             e.Mode,
 		InstanceID:      instanceID,

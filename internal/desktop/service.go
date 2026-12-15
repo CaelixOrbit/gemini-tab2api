@@ -25,6 +25,7 @@ type Status struct {
 	BrowserAvailable      bool   `json:"browserAvailable"`
 	BrowserWindowControls bool   `json:"browserWindowControls"`
 	AutoStart             bool   `json:"autoStart"`
+	CaptureFailures       bool   `json:"captureFailures"`
 	SilentStart           bool   `json:"silentStart"`
 	TraySupported         bool   `json:"traySupported"`
 	CloseToTray           bool   `json:"closeToTray"`
@@ -120,6 +121,8 @@ func (s *Session) EnsureChromium(ctx context.Context, dataDir string) (string, e
 func (s *Session) GatewayStarted(server *gateway.Server, address, extensionPath string, hideWhenReady bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// The preference may have changed while waiting for Chromium installation.
+	server.SetCaptureFailures(s.config.CaptureFailures)
 	s.server = server
 	s.status.Address = address
 	s.status.ExtensionPath = extensionPath

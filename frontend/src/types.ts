@@ -33,6 +33,7 @@ export interface DesktopStatus {
   browserWindowControls: boolean;
   autoStart: boolean;
   silentStart: boolean;
+  captureFailures: boolean;
   traySupported: boolean;
   closeToTray: boolean;
   extensionPath: string;
@@ -45,7 +46,8 @@ export interface Actions {
   copied: CopyTarget | null;
   copy: (target: CopyTarget) => void;
   installChromium: () => void;
-  setPreference: (name: "autoStart" | "silentStart" | "closeToTray", value: boolean) => void;
+  openCaptureDir: () => void;
+  setPreference: (name: "autoStart" | "silentStart" | "closeToTray" | "captureFailures", value: boolean) => void;
   setBrowserVisible: (visible: boolean) => void;
 }
 

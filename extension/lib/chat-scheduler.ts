@@ -13,6 +13,8 @@ type Chat = {
   tab?: PoolTab;
   port?: Browser.runtime.Port;
   running?: boolean;
+  captureFailures?: boolean;
+  blockedRaw?: Set<number>;
   cancelling?: boolean;
   recycling?: boolean;
   timedOut?: boolean;
@@ -338,6 +340,7 @@ export function createChatScheduler() {
       return;
     }
     chat.running = true;
+    chat.captureFailures = request.captureFailures === true;
     chat.target = request.conversationUrl;
     if (!toTab(port, { ...request, type: 'run_chat', env: current.env })) {
       fail(chat, accessError(request.requestId, 'unknown'));
@@ -451,8 +454,23 @@ export function createChatScheduler() {
         if (chat?.port === port) void recycle(chat);
       } else if (message.type === 'tab:event') {
         const chat = chats.get(message.event.requestId);
-        if (!chat || chat.port !== port || chat.recycling) return;
+        if (!chat || chat.port !== port) return;
         const { event } = message;
+        if (chat.recycling && event.type !== 'ext:network_stats') return;
+        if (event.type === 'ext:capture') {
+          if (!chat.captureFailures || chat.cancelling) return;
+          if (event.kind === 'raw') {
+            // Keep deltas and terminal messages moving even if the gateway stalls.
+            if (chat.blockedRaw?.has(event.streamId)) return;
+            if (chat.connection.socket.bufferedAmount > 8 * 1024 * 1024) {
+              (chat.blockedRaw ??= new Set()).add(event.streamId);
+              transmit(chat.connection, { ...event, kind: 'truncated', data: '' });
+              return;
+            }
+          }
+          transmit(chat.connection, event);
+          return;
+        }
         if (event.type === 'ext:chat_progress' && event.stage === 'click') chat.submitted = true;
         if (event.type === 'ext:stream_delta' || event.type === 'ext:chat_progress' || event.type === 'ext:network_stats') {
           if (!chat.cancelling || event.type === 'ext:network_stats') transmit(chat.connection, event);

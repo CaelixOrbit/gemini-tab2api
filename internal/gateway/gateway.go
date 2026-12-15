@@ -43,6 +43,8 @@ type Options struct {
 	MaxWarmTabs     int
 	IdleTabTimeout  time.Duration
 	Logger          *logs.Store
+	CaptureDir      string
+	CaptureFailures bool
 }
 
 type Server struct {
@@ -52,11 +54,14 @@ type Server struct {
 	stop   context.CancelFunc
 	paired sync.Once
 
-	mu           sync.Mutex
-	addr         net.Addr
-	active       *extension
-	quota        *quotaStatus
-	inFlightURLs map[string]bool
+	mu            sync.Mutex
+	addr          net.Addr
+	active        *extension
+	quota         *quotaStatus
+	inFlightURLs  map[string]bool
+	captures      map[*failureCapture]bool
+	captureBytes  int
+	captureWrites sync.RWMutex
 }
 
 func New(opts Options) *Server {

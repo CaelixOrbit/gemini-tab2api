@@ -1,5 +1,6 @@
 import type { Browser } from 'wxt/browser';
 import * as dom from './gemini-dom';
+import type { FailureCapture } from './failure-capture';
 import { NetworkDiagnostic } from './network-stats';
 import { isReplyText } from './process-session';
 import { ReplyBuffer, ReplyInconsistentError } from './reply-buffer';
@@ -14,6 +15,7 @@ export type Run = {
   reply: ReplyBuffer;
   inconsistency?: ReplyInconsistentError;
   network: NetworkDiagnostic;
+  recording?: FailureCapture;
   submittedAt?: number;
   submittedEpoch?: number;
   snapshotAt?: number;
@@ -88,8 +90,22 @@ export function observeReplies(
     const data = event.data;
     const run = current();
     if (data?.source !== NET_SOURCE || data.endpoint !== 'process_session' || !run ||
-        run.controller.signal.aborted ||
         !Number.isSafeInteger(data.id) || data.id <= 0 || (data.transport !== 'fetch' && data.transport !== 'xhr')) return;
+    if (run.controller.signal.aborted) {
+      // Include in-flight decoder totals in the final cancellation report,
+      // without forwarding any more text or recording unrelated new requests.
+      if (data.phase === 'stats' || data.phase === 'end') {
+        run.network.observe(data, run.submittedAt !== undefined);
+      }
+      return;
+    }
+    try {
+      run.recording?.observe(data);
+    } catch {
+      run.recording?.close();
+      run.recording = undefined;
+    }
+    if (data.phase === 'raw' || data.phase === 'truncated') return;
     run.network.observe(data, run.submittedAt !== undefined);
     if (data.phase === 'stats') return;
     // A rewrite of emitted text is terminal. Later frames can only add diagnostics.

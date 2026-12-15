@@ -21,6 +21,7 @@ const labels: Record<string, string> = {
   port: "监听端口", reset_at: "额度恢复时间（本地）",
   request_id: "请求 ID", connection_id: "连接 ID", outcome: "结果", phase: "处理阶段",
   route: "路由", model: "模型", stream: "流式请求", sse_started: "已开始推流", status: "HTTP 状态",
+  capture_dir: "留存子目录", capture_truncated: "样本已截断", capture_error: "留存错误",
   error_code: "错误码", source: "错误来源", reason: "原因", checkpoint: "会话检查点",
   queue_ms: "排队耗时", prepare_ms: "准备耗时", dispatch_ms: "发送耗时", elapsed_ms: "总耗时",
   reply_bytes: "回复大小", history_messages: "历史消息", prompt_chars: "提示词长度",

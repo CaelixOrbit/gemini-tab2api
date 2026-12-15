@@ -11,6 +11,7 @@ import (
 )
 
 type chatDiagnostic struct {
+	capture      *failureCapture
 	logger       *logs.Store
 	requestID    string
 	connectionID string
@@ -88,6 +89,10 @@ func (d *chatDiagnostic) end(outcome, reason string, fault *apiError) {
 		"queue_ms": d.queueTime.Milliseconds(), "prepare_ms": d.prepareTime.Milliseconds(), "elapsed_ms": elapsed, "reply_bytes": replyBytes,
 	}
 	maps.Copy(details, progress)
+	if d.capture != nil && ((outcome == "error" && fault != nil && captureFailure(code, status)) ||
+		(outcome == "cancelled" && reason == "client_cancelled")) {
+		d.capture.persist(d.start, details)
+	}
 	d.logger.Record(level, "gateway.chat_end", message, details)
 }
 

@@ -1,3 +1,4 @@
+import { FailureCapture } from './failure-capture';
 import { delay } from './tab-clock';
 import type { Browser } from 'wxt/browser';
 import * as dom from './gemini-dom';
@@ -165,6 +166,11 @@ export function createChatRunner(
         };
       }
     }
+    try {
+      run.recording?.finish();
+    } catch {
+      run.recording?.close();
+    }
     reportNetwork(run, true);
     if (active === run) active = undefined;
     console.info('[gt2a] chat', {
@@ -191,6 +197,15 @@ export function createChatRunner(
       return;
     }
     active = createRun(message, connection);
+    if (message.captureFailures === true) {
+      try {
+        const recording = new FailureCapture(message.requestId, event => send({ type: 'tab:event', event }, connection));
+        active.recording = recording;
+        active.controller.signal.addEventListener('abort', () => recording.close(), { once: true });
+      } catch {
+        // Optional capture must never prevent submission.
+      }
+    }
     void chat(active, message);
   }
 
@@ -198,7 +213,11 @@ export function createChatRunner(
     start,
     get busy() { return !!active; },
     abort(requestId: string) {
-      if (active?.requestId === requestId) active.controller.abort();
+      if (active?.requestId !== requestId) return;
+      // Flush before attempting to stop the page: the worker may have to
+      // recycle a non-responsive tab before the usual terminal report.
+      reportNetwork(active, true);
+      active.controller.abort();
     },
     disconnect(port: Port) {
       if (active?.port === port) {

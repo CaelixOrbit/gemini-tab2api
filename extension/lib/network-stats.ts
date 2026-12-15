@@ -25,6 +25,7 @@ export class NetworkDiagnostic {
   private lastReport = -Infinity;
 
   observe(data: NetMessage, submitted: boolean) {
+    if (data.phase === 'raw' || data.phase === 'truncated') return;
     if (data.phase === 'request') {
       if (!this.streams.has(data.id) && Number.isFinite(data.startedAt)) {
         this.streams.set(data.id, { transport: data.transport, startedAt: data.startedAt, totals: { ...emptyTotals } });

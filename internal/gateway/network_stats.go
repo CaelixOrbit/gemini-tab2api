@@ -74,6 +74,17 @@ func (p *chatProgress) updateNetwork(raw json.RawMessage) {
 	defer p.mu.Unlock()
 	if p.stopped.IsZero() {
 		p.network.networkStats = &stats
+		// A later empty snapshot must never erase evidence of an earlier reply
+		// or a restricted response when deciding whether to keep a cancellation.
+		if stats.Matched != 0 || stats.Texts != 0 || stats.SelectedID != nil || stats.FirstTextMs != nil ||
+			stats.Deltas != 0 || stats.OutputBytes != 0 {
+			p.skipCancelCapture = true
+		}
+		for _, end := range stats.Ends {
+			if end.Matched != 0 || (end.Status != nil && excludedStatus(int(*end.Status))) {
+				p.skipCancelCapture = true
+			}
+		}
 	}
 }
 

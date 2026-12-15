@@ -1,5 +1,6 @@
 import { processSessionUrl, ProcessSessionDecoder } from '../lib/process-session';
-import { isSuccess, NET_SOURCE, type EndReason, type NetMessage, type SkipReason, type StreamTotals, type Transport } from '../lib/protocol';
+import { MAX_STREAMS, RAW_BYTES, splitCapture } from '../lib/failure-capture';
+import { CAPTURE_CONTROL, isSuccess, NET_SOURCE, type EndReason, type NetMessage, type SkipReason, type StreamTotals, type Transport } from '../lib/protocol';
 
 const utf8 = new TextEncoder();
 type SkippedRpc = { method: string };
@@ -24,7 +25,8 @@ async function watchResponse(response: Response, capture: Capture) {
       capture.end('error', status, 'urlMismatch');
       return;
     }
-    if (isSuccess(status)) {
+    const success = isSuccess(status);
+    if (success || capture.recording()) {
       const reader = response.clone().body?.getReader();
       if (reader) {
         const decoder = new TextDecoder();
@@ -32,7 +34,8 @@ async function watchResponse(response: Response, capture: Capture) {
           for (;;) {
             const { value, done } = await reader.read();
             const chunk = decoder.decode(value, { stream: !done });
-            capture.push(chunk, value?.byteLength ?? 0);
+            if (success) capture.push(chunk, value?.byteLength ?? 0);
+            else capture.raw(chunk);
             if (done) break;
           }
         } finally {
@@ -47,6 +50,8 @@ async function watchResponse(response: Response, capture: Capture) {
 }
 
 type Capture = {
+  recording(): boolean;
+  raw(chunk: string): void;
   push(chunk: string, byteLength?: number): void;
   end(reason: EndReason, httpStatus?: number, skipReason?: SkipReason): void;
 };
@@ -59,6 +64,15 @@ export default defineContentScript({
   noScriptStartedPostMessage: true,
   main() {
     let sequence = 0;
+    let recording: { id: string; remaining: number; streams: number } | undefined;
+    // Scope response copying to a single run. A late stream from the previous
+    // chat cannot attach itself to the next chat's budget.
+    window.addEventListener(CAPTURE_CONTROL, event => {
+      const id = (event as CustomEvent<string>).detail;
+      if (typeof id !== 'string') return;
+      if (!id.startsWith('-')) recording = { id, remaining: RAW_BYTES, streams: 0 };
+      else if (recording?.id === id.slice(1)) recording = undefined;
+    });
     const post = (message: NetMessage) => window.postMessage(message, location.origin);
     function track(transport: Transport): Capture {
       const base = { source: NET_SOURCE, endpoint: 'process_session', id: ++sequence, transport } as const;
@@ -76,8 +90,35 @@ export default defineContentScript({
           filtered_control: stats.filteredControl, matched: stats.matched,
         };
       }
-      post({ ...base, phase: 'request', startedAt: performance.timeOrigin + performance.now() });
+      const session = recording;
+      let clipped = false;
+      let carry = '';
+      const enabled = !!session && ++session.streams <= MAX_STREAMS;
+      function raw(chunk: string, final = false) {
+        if (!session || !enabled || session !== recording || clipped) return;
+        let value = carry + chunk;
+        carry = '';
+        if (!final && /[\uD800-\uDBFF]$/.test(value)) {
+          carry = value.slice(-1);
+          value = value.slice(0, -1);
+        }
+        try {
+          const result = splitCapture(value, session.remaining, data => post({ ...base, phase: 'raw', data }));
+          session.remaining = result.remaining;
+          if (result.truncated) {
+            clipped = true;
+            post({ ...base, phase: 'truncated' });
+          }
+        } catch {
+          // Losing diagnostic data must not interrupt normal network decoding.
+          clipped = true;
+        }
+      }
+
+      post({ ...base, phase: 'request', startedAt: performance.timeOrigin + performance.now(), captureId: session?.id });
       return {
+        recording: () => enabled && session === recording && !clipped,
+        raw,
         push(chunk, byteLength) {
           if (byteLength || (byteLength === undefined && chunk)) {
             chunks++;
@@ -89,6 +130,7 @@ export default defineContentScript({
               splitSurrogate = /[\uD800-\uDBFF]$/.test(chunk);
             }
           }
+          if (chunk && enabled) raw(chunk);
           const texts = chunk ? decoder.push(chunk) : [];
           const now = performance.now();
           // The run can complete before stream end. Publish this batch's totals
@@ -103,6 +145,7 @@ export default defineContentScript({
           }
         },
         end(reason, httpStatus, skipReason) {
+          if (carry) raw('', true);
           post({ ...base, phase: 'end', reason, totals: totals(), skip: skipReason, ...(httpStatus === undefined ? {} : { httpStatus }) });
           console.info('[gt2a:hook] stream_end', {
             id: base.id, transport, reason, httpStatus, chunks, bytes, snapshots, decodeStats: decoder.stats,
@@ -182,7 +225,7 @@ export default defineContentScript({
         try {
           // abort() clears status and responseText before dispatching abort.
           if (this.status) status = this.status;
-          if (this.readyState < XMLHttpRequest.LOADING || !isSuccess(this.status)) return;
+          if (this.readyState < XMLHttpRequest.LOADING || (!isSuccess(this.status) && !capture.recording())) return;
           if (this.responseType !== '' && this.responseType !== 'text') {
             skipReason = 'nonTextResponseType';
             return;
@@ -195,7 +238,8 @@ export default defineContentScript({
           if (text.length <= offset) return;
           const chunk = text.slice(offset);
           offset = text.length;
-          capture.push(chunk);
+          if (isSuccess(this.status)) capture.push(chunk);
+          else capture.raw(chunk);
         } catch {
           // An unreadable response must not interfere with native XHR or reuse.
         }

@@ -28,6 +28,7 @@ type prepareTask struct {
 }
 
 type chatTask struct {
+	CaptureFailures bool         `json:"captureFailures"`
 	Type            string       `json:"type"`
 	RequestID       string       `json:"requestId"`
 	Model           string       `json:"model"`
@@ -44,6 +45,10 @@ type quotaStatus struct {
 }
 
 type extensionMessage struct {
+	StreamID        uint64          `json:"streamId"`
+	Transport       string          `json:"transport"`
+	Kind            string          `json:"kind"`
+	Data            string          `json:"data"`
 	Recycle         string          `json:"recycle"`
 	Network         json.RawMessage `json:"network"`
 	Type            string          `json:"type"`
